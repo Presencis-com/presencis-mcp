@@ -1,0 +1,33 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "dev.presencis/verification",
+  "title": "Presencis Global API Platform",
+  "description": "Deterministic solvers, AI guardrails & proof-carrying APIs with offline Ed25519 + ML-DSA-65 WASM.",
+  "version": "0.8.0",
+  "websiteUrl": "https://presencis.dev/apis/",
+  "repository": {
+    "url": "https://github.com/Presencis-com/presencis-mcp",
+    "source": "github"
+  },
+  "packages": [
+    {
+      "registryType": "npm",
+      "registryBaseUrl": "https://registry.npmjs.org",
+      "identifier": "@presencis/mcp",
+      "version": "0.8.0",
+      "runtimeHint": "npx",
+      "transport": {
+        "type": "stdio"
+      },
+      "environmentVariables": [
+        {
+          "name": "PRESENCIS_API_KEY",
+          "description": "Optional Bearer token (pk_live_...) for higher stateless quotas or persistent sovereign custody ledgers.",
+          "isRequired": false,
+          "isSecret": true,
+          "format": "string"
+        }
+      ]
+    }
+  ]
+}

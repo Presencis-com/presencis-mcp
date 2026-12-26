@@ -1,0 +1,111 @@
+{
+  "name": "@presencis/mcp",
+  "version": "0.8.0",
+  "mcpName": "dev.presencis/verification",
+  "description": "Presencis Global API Platform MCP server and headless CLI \u2014 deterministic solvers, AI guardrails & proof-carrying APIs with automatic offline Ed25519 + ML-DSA-65 (FIPS 204) WebAssembly verification.",
+  "type": "module",
+  "license": "Apache-2.0",
+  "author": "Presencis Ltd <research@presencis.dev> (https://presencis.dev/)",
+  "homepage": "https://presencis.dev/apis/",
+  "bugs": {
+    "url": "https://github.com/Presencis-com/presencis-mcp/issues",
+    "email": "research@presencis.dev"
+  },
+  "keywords": [
+    "presencis",
+    "mcp",
+    "model-context-protocol",
+    "cli",
+    "verification-api",
+    "post-quantum",
+    "ml-dsa-65",
+    "ed25519",
+    "ai-bom",
+    "cbom",
+    "vsbom",
+    "living-vsbom",
+    "lip-compute",
+    "tfpak",
+    "spend-mandate",
+    "attestation",
+    "procurement",
+    "policy-drift",
+    "vcg-auction",
+    "threshold-custody",
+    "compute-api",
+    "pii-redaction",
+    "erasure-coding",
+    "data-residency",
+    "siem",
+    "kyb",
+    "polypharmacy",
+    "clinical-triage",
+    "regulatory-impact",
+    "fairness",
+    "vendor-matrix",
+    "knowledge-pack",
+    "ai-proposal-review",
+    "duty-escalation",
+    "ehds",
+    "life-safety",
+    "model-admission",
+    "pqc-cbom",
+    "graph-resilience",
+    "decision-gate",
+    "spreadsheet-audit",
+    "doc-quarantine",
+    "payee-shield",
+    "sovereignty-dial",
+    "commerce-margin",
+    "decimal-migration",
+    "agent-shield",
+    "causal-undo",
+    "decision-arbiter",
+    "token-diet",
+    "licence-verify",
+    "policy-replay",
+    "wasm",
+    "mcp-server",
+    "ai-guardrails",
+    "deterministic-api",
+    "eu-ai-act",
+    "dora",
+    "sbom",
+    "cyclonedx-cbom",
+    "dicom-redaction"
+  ],
+  "main": "./src/index.mjs",
+  "exports": {
+    ".": "./src/index.mjs",
+    "./verifier": "./src/verifier.mjs",
+    "./client": "./src/client.mjs",
+    "./server": "./src/mcp-server.mjs",
+    "./package.json": "./package.json"
+  },
+  "bin": {
+    "presencis-mcp": "bin/presencis-mcp.mjs"
+  },
+  "files": [
+    "bin/",
+    "src/",
+    "server.json",
+    "README.md",
+    "LICENSE"
+  ],
+  "scripts": {
+    "test": "node --test test/smoke.test.mjs"
+  },
+  "dependencies": {
+    "@presencis/verify": "^0.1.0"
+  },
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Presencis-com/presencis-mcp.git"
+  }
+}

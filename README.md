@@ -566,6 +566,17 @@ What these receipts do not claim:
 - `verify_release_pack` — walk through zero-network offline verification of a `TFPAK001` release pack and saved receipts (`pack_path`, `pins_path`)
 - `integrate_privacy_budget` — generate a fail-closed debit-before-release Rényi-DP privacy budget workflow (`budget_id`, `mechanism`)
 
+## Glama MCP Directory & Online Inspector
+
+[![Presencis Global API Platform MCP server](https://glama.ai/mcp/servers/Presencis-com/presencis-mcp/badges/score.svg)](https://glama.ai/mcp/servers/Presencis-com/presencis-mcp)
+
+View [Presencis Global API Platform on Glama](https://glama.ai/mcp/servers/Presencis-com/presencis-mcp) to:
+
+- browse the server's tools and check its quality score
+- test the server online using [MCP Inspector](https://glama.ai/mcp/inspector)
+
+---
+
 ## Official MCP Registry
 
 - Server name: `dev.presencis/verification`

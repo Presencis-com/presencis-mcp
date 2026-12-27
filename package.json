@@ -1,12 +1,16 @@
 {
   "name": "@presencis/mcp",
-  "version": "0.8.0",
+  "version": "0.9.0",
   "mcpName": "dev.presencis/verification",
-  "description": "Presencis Global API Platform MCP server and headless CLI \u2014 deterministic solvers, AI guardrails & proof-carrying APIs with automatic offline Ed25519 + ML-DSA-65 (FIPS 204) WebAssembly verification.",
+  "description": "Model Context Protocol (MCP) server and headless CLI for the 43 live Presencis Verification & Compute APIs (71 MCP tools) — with automatic offline Ed25519 + ML-DSA-65 (FIPS 204) WebAssembly signature verification.",
   "type": "module",
   "license": "Apache-2.0",
   "author": "Presencis Ltd <research@presencis.dev> (https://presencis.dev/)",
   "homepage": "https://presencis.dev/apis/",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/Presencis-com/presencis-mcp.git"
+  },
   "bugs": {
     "url": "https://github.com/Presencis-com/presencis-mcp/issues",
     "email": "research@presencis.dev"
@@ -64,15 +68,10 @@
     "token-diet",
     "licence-verify",
     "policy-replay",
-    "wasm",
-    "mcp-server",
-    "ai-guardrails",
-    "deterministic-api",
-    "eu-ai-act",
-    "dora",
-    "sbom",
-    "cyclonedx-cbom",
-    "dicom-redaction"
+    "repo-audit",
+    "mcp-firewall",
+    "session-tape",
+    "wasm"
   ],
   "main": "./src/index.mjs",
   "exports": {
@@ -80,6 +79,8 @@
     "./verifier": "./src/verifier.mjs",
     "./client": "./src/client.mjs",
     "./server": "./src/mcp-server.mjs",
+    "./audit": "./src/audit.mjs",
+    "./proxy": "./src/proxy.mjs",
     "./package.json": "./package.json"
   },
   "bin": {
@@ -93,7 +94,7 @@
     "LICENSE"
   ],
   "scripts": {
-    "test": "node --test test/smoke.test.mjs"
+    "test": "node --test test/smoke.test.mjs test/audit-proxy.test.mjs"
   },
   "dependencies": {
     "@presencis/verify": "^0.1.0"
@@ -103,9 +104,5 @@
   },
   "publishConfig": {
     "access": "public"
-  },
-  "repository": {
-    "type": "git",
-    "url": "git+https://github.com/Presencis-com/presencis-mcp.git"
   }
 }

@@ -10,7 +10,7 @@ import {
   loadBundledWasm,
 } from '@presencis/verify/node';
 
-export const PACKAGE_VERSION = '0.8.0';
+export const PACKAGE_VERSION = '0.9.0';
 export const WASM_BYTES = 128_499;
 export const WASM_SHA256 = '523cf4ee412363ed66595c11b78b08836f58504d069dc6fd1eeb9d21e1314d71';
 export const SIGNING_DOMAIN = 'presencis-verify-api-v1:';
@@ -120,6 +120,25 @@ export function isExactSafeIntegerToken(rawToken, numericValue, { nonNegative = 
 
 export function isExactNonNegSafeIntegerToken(rawToken, numericValue) {
   return isExactSafeIntegerToken(rawToken, numericValue, { nonNegative: true });
+}
+
+// The magnitude of a JSON number as its digits without zeros at either end and a power of ten, so that every spelling of one
+// decimal gives the same text. No digit is rounded.
+function decimalMagnitude(text) {
+  const [mantissa, exponent = '0'] = text.toLowerCase().replace(/^-/, '').split('e');
+  const [whole, fraction = ''] = mantissa.split('.');
+  const digits = whole + fraction;
+  let start = 0;
+  let end = digits.length;
+  while (start < end && digits[start] === '0') start += 1;
+  while (end > start && digits[end - 1] === '0') end -= 1;
+  return start === end ? '0' : `${digits.slice(start, end)}e${Number(exponent) - fraction.length + digits.length - end}`;
+}
+
+// Whether a number keeps its exact decimal value when it is parsed and then written again. 0.1 does: it is written as 0.1.
+// 0.10000000000000001 does not, because it would be written as 0.1 too.
+export function isExactDecimalToken(rawToken, numericValue) {
+  return Number.isFinite(numericValue) && decimalMagnitude(rawToken) === decimalMagnitude(JSON.stringify(numericValue));
 }
 
 export const isCount = (value) => Number.isSafeInteger(value) && value >= 0;

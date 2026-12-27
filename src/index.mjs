@@ -74,4 +74,27 @@ export {
   verifyTfpakOffline,
 } from './verifier.mjs';
 
+export {
+  AUDIT_SCHEMA,
+  CI_WORKFLOW_PATH,
+  MAX_AUDIT_FILES,
+  MAX_FILE_READ_BYTES,
+  buildCiWorkflow,
+  extractRepoAudit,
+  formatAuditText,
+  runRepoAudit,
+  writeCiWorkflow,
+} from './audit.mjs';
+
+export {
+  AGENT_META_KEY,
+  FIREWALL_ERROR_CODE,
+  TOOL_PINS_SCHEMA,
+  computeToolPins,
+  createMcpFirewallProxy,
+  planSessionUndo,
+  runMcpProxy,
+  verifySessionTape,
+} from './proxy.mjs';
+
 export { runCli } from './cli.mjs';

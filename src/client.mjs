@@ -289,7 +289,7 @@ const landedCostOf = (line) => {
 // Whether two writes meet: they name the same resource, or one names a part of the other. A path contains every field of its
 // file, and a field every field below it.
 const contains = (outer, inner) => inner === outer || inner.startsWith(`${outer}${outer.includes('#') ? '.' : '#'}`);
-const writesMeet = (left, right) => contains(left, right) || contains(right, left);
+export const writesMeet = (left, right) => contains(left, right) || contains(right, left);
 
 // What an undo plan has to take back and what it has to hold, worked out from the submitted log as the API does it. From the newest
 // target to the oldest, a reversible one is taken back unless a later write that stays meets its resource, and a later target that
@@ -1932,6 +1932,20 @@ export class PresencisApiClient {
     this.timeoutMs = timeoutMs;
     this._fetch = fetchImpl;
     this._keysCache = null;
+    this._observer = null;
+  }
+
+  // This client again, telling observer of each request at the moment it is handed to the transport, and of each HTTP response at
+  // the moment it arrives. A request that is refused on this machine is never handed over, so nobody is told of it.
+  observedBy(observer) {
+    return Object.assign(Object.create(Object.getPrototypeOf(this)), this, { _observer: observer });
+  }
+
+  async _send(url, init) {
+    this._observer?.onRequest();
+    const response = await this._fetch(url, init);
+    this._observer?.onResponse();
+    return response;
   }
 
   hasApiKey() {
@@ -2000,7 +2014,7 @@ export class PresencisApiClient {
 
     let response;
     try {
-      response = await this._fetch(this.apiBase + path, {
+      response = await this._send(this.apiBase + path, {
         method,
         headers,
         body: serialized,
@@ -2118,7 +2132,7 @@ export class PresencisApiClient {
     const url = `${this.schemasBase}/schemas/${slug}.schema.json`;
     let response;
     try {
-      response = await this._fetch(url, {
+      response = await this._send(url, {
         method: 'GET',
         headers: {
           Accept: 'application/schema+json, application/json',

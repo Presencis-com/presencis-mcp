@@ -2,6 +2,14 @@
 
 import { readFileSync, statSync } from 'node:fs';
 import {
+  MAX_AUDIT_FILES,
+  assertCiTarget,
+  buildCiWorkflow,
+  formatAuditText,
+  runRepoAudit,
+  writeCiWorkflow,
+} from './audit.mjs';
+import {
   COMPUTE_OPERATIONS,
   LEDGER_INTEGER_POLICIES,
   MAX_STANDARD_BODY_BYTES,
@@ -12,6 +20,9 @@ import {
   savedRequestBinding,
 } from './client.mjs';
 import { PACKAGE_VERSION, createMcpServer } from './mcp-server.mjs';
+import { runMcpProxy } from './proxy.mjs';
+import { assertWritableTarget, resolveRoot, writeFileAtomic } from './safe-files.mjs';
+import { MAX_TAPE_BYTES, planSessionUndo, verifySessionTape } from './session-tape.mjs';
 import { createStreamGuard } from './stream-guard.mjs';
 import {
   MAX_OFFLINE_TFPAK_BYTES,
@@ -103,6 +114,40 @@ Commands (Stateless Compute — no API key required; anything returned beside th
                                       (needs a connection; valid proves the issuer only if you already held its key)
   replay-policy <file|->              POST /v1/compute/policy-replay + offline signature check
                                       (speaks for the submitted events; no rule is put into use)
+
+Commands (Repository Audit — no API key required):
+  audit [dir] [--offline] [--format json|text] [--out <file>] [--ci] [--write-ci [--force]] [--scan-user-mcp]
+        [--max-files N] [--policy <policy.json>] [--shelf-life-years N]
+                                      Audit package manifests, declared cryptography, MCP server configs, and .safetensors
+                                      headers, and verify each signed receipt offline. Findings reflect declared or extracted
+                                      metadata, not runtime execution or an analysis of the source code. No source code, model
+                                      weights, environment values, or credentials are sent. --offline sends nothing at all.
+                                      Exit 1: a hardcoded secret, a file or receipt that fails, a blocking verdict, an expired
+                                      BOM, or incomplete coverage: a file or directory that cannot be read, a limit that was
+                                      reached, or anything else that was not assessed. That is never reported as a pass
+
+Commands (MCP Firewall & Flight Recorder — no API key required):
+  proxy [--policy <policy.json>] [--tool-pins <pins.json>] [--write-pins <pins.json>] [--tape <session.ptape.json>]
+        [--agent-id <id>] [--offline-policy] -- <cmd> [args...]
+                                      Run an MCP server behind a fail-closed firewall: pin its tool manifest, and judge every
+                                      tools/call before the server sees it. Each well-formed call (valid JSON-RPC framing, an
+                                      id, exact numbers, parameters of the right shape, and a valid agent id) goes onto a
+                                      hash-chained tape with the decision. A malformed one is refused at once and not recorded.
+                                      Writes to one resource are forwarded one at a time, each after the one before has ended.
+                                      A forwarded call gets a second entry when the server answers or exits: succeeded,
+                                      tool_error, rpc_error, or unknown.
+                                      Only --tape writes a file. Without it the tape is kept in memory and lost on exit.
+                                      It governs the JSON-RPC traffic that passes through it, and cannot hold back system calls
+                                      that the server makes by itself. The text of each call is sent to the API to be judged,
+                                      unless --offline-policy judges it on this machine. {session} in --tape is the session id
+  verify-session-tape <session.ptape.json|-> [--keys <keys.json> | --fetch-keys]
+                                      Verify the hash chain of a tape and every signed receipt on it offline (exit 1 if altered)
+  undo <session.ptape.json|-> --agent <agent-id> [--out <plan.json>]
+                                      Verify a tape, then POST /v1/compute/causal-undo for a plan that takes back one agent's
+                                      calls and keeps the rest (a plan only: rollback_executed is false, and nothing is reverted).
+                                      Calls that failed or only read are left out. Exit 1 without a plan if any forwarded call
+                                      that is not read_only has an unknown execution outcome, or if two such calls on one
+                                      resource overlapped, so that the order of the writes is ambiguous
 
 Commands (Account — requires any PRESENCIS_API_KEY, evaluation or Licensed Tier-1):
   whoami                              GET /v1/whoami: workspace, plan, API scopes, and quota behind the key
@@ -229,11 +274,39 @@ function unwrapKeysDocument(input) {
   return input;
 }
 
-function takeFlagValue(args, flag) {
+// The value right behind an option. Another option is never taken for it, so a value that was left out is noticed before anything is
+// done. With stdin: true the flag names a file to read, and "-" stands for standard input.
+function valueBehind(args, idx, stdin) {
+  const value = args[idx + 1];
+  if (value === undefined || value === '' || (value.startsWith('-') && !(stdin && value === '-'))) throw new Error(`Missing value after ${args[idx]}`);
+  return value;
+}
+
+// Reads the options of a command in one pass from left to right, so that each value is the one behind its own option, whatever
+// comes later. files are the options that name a file to read. Returns { options, places }, or null when an option is not known or is
+// given twice.
+function readOptions(args, { values = [], files = [], switches = [] }) {
+  const options = {};
+  const places = [];
+  for (let index = 0; index < args.length; index += 1) {
+    const arg = args[index];
+    const takesValue = values.includes(arg) || files.includes(arg);
+    if (!takesValue && !switches.includes(arg)) {
+      if (arg.startsWith('-') && arg !== '-') return null;
+      places.push(arg);
+      continue;
+    }
+    if (Object.hasOwn(options, arg)) return null;
+    options[arg] = takesValue ? valueBehind(args, index, files.includes(arg)) : true;
+    if (takesValue) index += 1;
+  }
+  return { options, places };
+}
+
+function takeFlagValue(args, flag, { stdin = false } = {}) {
   const idx = args.indexOf(flag);
   if (idx === -1) return { present: false, value: null, rest: args };
-  if (idx + 1 >= args.length) throw new Error(`Missing value after ${flag}`);
-  const value = args[idx + 1];
+  const value = valueBehind(args, idx, stdin);
   const rest = [...args.slice(0, idx), ...args.slice(idx + 2)];
   return { present: true, value, rest };
 }
@@ -250,6 +323,47 @@ function parseNonNegInt(raw, name) {
     throw new Error(`${name} must be a non-negative safe integer.`);
   }
   return Number(raw);
+}
+
+// The published keys for an offline check: from a file, or fetched when that was asked for. Returns { refused } with the answer of a
+// failed fetch, and { keysDoc: null } when neither was asked for.
+async function readKeysOption({ '--keys': file, '--fetch-keys': isFetched = false }, apiClient, stdin) {
+  if (file !== undefined) return { keysDoc: unwrapKeysDocument(await readJsonFileOrStdin(file, MAX_STANDARD_BODY_BYTES, stdin)) };
+  if (!isFetched) return { keysDoc: null };
+  const fetched = await apiClient.getKeysDocument({ forceRefresh: false });
+  return fetched.ok ? { keysDoc: fetched.keys_document } : { refused: fetched };
+}
+
+const AUDIT_USAGE = 'Usage: presencis-mcp audit [dir] [--offline] [--format json|text] [--out <file>] [--ci] [--write-ci [--force]] [--scan-user-mcp] [--max-files N] [--policy <policy.json>] [--shelf-life-years N]';
+
+function parseAuditArgs(args) {
+  const read = readOptions(args, {
+    values: ['--format', '--out', '--max-files', '--shelf-life-years'],
+    files: ['--policy'],
+    switches: ['--offline', '--ci', '--write-ci', '--force', '--scan-user-mcp'],
+  });
+  // Anything left over gets fixed text and is never quoted back.
+  if (read === null) throw new Error(AUDIT_USAGE);
+  const {
+    '--format': format = 'json', '--out': out = null, '--policy': policy = null, '--max-files': maxFiles, '--shelf-life-years': shelfLifeYears,
+    '--offline': isOffline = false, '--ci': isCi = false, '--write-ci': writesCi = false, '--force': isForced = false,
+    '--scan-user-mcp': scanUserMcp = false,
+  } = read.options;
+  const [directory = '.', ...others] = read.places;
+  if (others.length > 0 || directory === '-' || !['json', 'text'].includes(format) || (isForced && !writesCi)) throw new Error(AUDIT_USAGE);
+  return {
+    directory,
+    format,
+    out,
+    policy,
+    isOffline,
+    showsCi: isCi || writesCi,
+    writesCi,
+    isForced,
+    scanUserMcp,
+    maxFiles: maxFiles === undefined ? MAX_AUDIT_FILES : parseNonNegInt(maxFiles, '--max-files'),
+    ...(shelfLifeYears === undefined ? {} : { shelfLifeYears: parseNonNegInt(shelfLifeYears, '--shelf-life-years') }),
+  };
 }
 
 // Parse "<id> [--after N] [--prev <hex>]" for the ledger tape commands.
@@ -291,6 +405,9 @@ export async function runCli(
     await server.runStdio({ input: stdin, output: stdout, error: stderr, verbose });
     return 0;
   }
+
+  // The firewall owns both streams for as long as its session lasts.
+  if (cmd === 'proxy') return runMcpProxy(rest, { stdin, stdout, stderr, client });
 
   const outGuard = createStreamGuard(stdout);
   const errGuard = createStreamGuard(stderr);
@@ -568,15 +685,14 @@ export async function runCli(
       }
 
       case 'verify-receipt': {
-        // Taken first, so that it is never read as the value of another flag.
-        const receiptOnlyFlag = takeBoolFlag(rest, '--receipt-only');
-        const keysFlag = takeFlagValue(receiptOnlyFlag.rest, '--keys');
+        const keysFlag = takeFlagValue(rest, '--keys', { stdin: true });
         const policyFlag = takeFlagValue(keysFlag.rest, '--policy');
         const keyIdFlag = takeFlagValue(policyFlag.rest, '--key-id');
-        const eventFlag = takeFlagValue(keyIdFlag.rest, '--event');
+        const eventFlag = takeFlagValue(keyIdFlag.rest, '--event', { stdin: true });
         const operationFlag = takeFlagValue(eventFlag.rest, '--expected-operation');
-        const requestFlag = takeFlagValue(operationFlag.rest, '--request-file');
-        const fetchFlag = takeBoolFlag(requestFlag.rest, '--fetch-keys');
+        const requestFlag = takeFlagValue(operationFlag.rest, '--request-file', { stdin: true });
+        const receiptOnlyFlag = takeBoolFlag(requestFlag.rest, '--receipt-only');
+        const fetchFlag = takeBoolFlag(receiptOnlyFlag.rest, '--fetch-keys');
         const [inputPath] = fetchFlag.rest;
         // Anything left over, such as --receipt-only=true or a repeated flag, gets fixed text and is never quoted back.
         if (fetchFlag.rest.length !== 1 || inputPath.startsWith('--')) {
@@ -672,6 +788,54 @@ export async function runCli(
         return writeJson(savedRes);
       }
 
+      case 'audit': {
+        const { directory, format, out, policy, isOffline, showsCi, writesCi, isForced, ...options } = parseAuditArgs(rest);
+        const root = resolveRoot(directory);
+        // Every place to write to is checked before anything is read or sent.
+        if (out !== null) assertWritableTarget(out);
+        if (writesCi) assertCiTarget(root, { force: isForced });
+        const bundle = await runRepoAudit(root, {
+          ...options,
+          offline: isOffline,
+          ci: showsCi,
+          client: isOffline ? null : apiClient,
+          ...(policy === null ? {} : { policy: await readJsonFileOrStdin(policy, MAX_STANDARD_BODY_BYTES, stdin) }),
+        });
+        const written = [];
+        if (out !== null) written.push(writeFileAtomic(out, JSON.stringify(bundle, null, 2) + '\n'));
+        if (writesCi) written.push(writeCiWorkflow(root, buildCiWorkflow(bundle.checks.bom), { force: isForced }));
+        for (const file of written) safeWriteErr(`Wrote ${JSON.stringify(file)}\n`);
+        if (format === 'json') return writeJson(bundle);
+        safeWrite(formatAuditText(bundle));
+        return bundle.ok ? 0 : 1;
+      }
+
+      case 'verify-session-tape': {
+        const { options, places } = readOptions(rest, { files: ['--keys'], switches: ['--fetch-keys'] }) ?? { options: {}, places: [] };
+        if (places.length !== 1 || Object.keys(options).length > 1) {
+          throw new Error('Usage: presencis-mcp verify-session-tape <session.ptape.json|-> [--keys <keys.json> | --fetch-keys]');
+        }
+        const [inputPath] = places;
+        if (inputPath === '-' && options['--keys'] === '-') throw new Error('Only one argument may read from stdin ("-").');
+        const tape = await readJsonFileOrStdin(inputPath, MAX_TAPE_BYTES, stdin);
+        const { keysDoc, refused } = await readKeysOption(options, apiClient, stdin);
+        return writeJson(refused ?? await verifySessionTape(tape, keysDoc));
+      }
+
+      case 'undo': {
+        const { options, places } = readOptions(rest, { values: ['--agent', '--out'] }) ?? { options: {}, places: [] };
+        const { '--agent': agent, '--out': out } = options;
+        if (agent === undefined || places.length !== 1) {
+          throw new Error('Usage: presencis-mcp undo <session.ptape.json|-> --agent <agent-id> [--out <plan.json>]');
+        }
+        if (out !== undefined) assertWritableTarget(out);
+        const tape = await readJsonFileOrStdin(places[0], MAX_TAPE_BYTES, stdin);
+        const plan = await planSessionUndo(tape, agent, { client: apiClient });
+        // Only a verified plan is worth keeping. A refusal is printed and written nowhere.
+        if (out !== undefined && plan.ok) writeFileAtomic(out, JSON.stringify(plan, null, 2) + '\n');
+        return writeJson(plan);
+      }
+
       case 'verify-tape': {
         const selected = [];
         let remaining = rest;
@@ -680,8 +844,8 @@ export async function runCli(
           if (taken.present) selected.push({ idField: field, id: taken.value });
           remaining = taken.rest;
         }
-        const keysFlag = takeFlagValue(remaining, '--keys');
-        const headFlag = takeFlagValue(keysFlag.rest, '--head');
+        const keysFlag = takeFlagValue(remaining, '--keys', { stdin: true });
+        const headFlag = takeFlagValue(keysFlag.rest, '--head', { stdin: true });
         const tenantFlag = takeFlagValue(headFlag.rest, '--tenant');
         const afterFlag = takeFlagValue(tenantFlag.rest, '--after');
         const prevFlag = takeFlagValue(afterFlag.rest, '--prev');

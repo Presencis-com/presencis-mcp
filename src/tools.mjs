@@ -788,6 +788,76 @@ export const TOOLS = Object.freeze([
     'Run recorded decisions through a changed rule set before it goes live, via POST /v1/compute/policy-replay. Read verdict (safe_to_promote, regression_detected, or flip_budget_exceeded), incident_prevented_event_ids, false_negative_event_ids, allow_to_deny_flips, deny_to_allow_flips, rule_matches, and unanswered_condition_count. It speaks for the submitted events only, takes the recorded and reviewed outcomes as stated, and puts no rule into use, so safe_to_promote is not an approval. An answer whose receipt does not state rules_promoted: false is refused.',
     'Replay request ({ replay_id, max_allowed_flips: 0..250, max_false_negatives: 0..250, default_effect: allow|deny, candidate_rules: [{ rule_id, priority (lowest first), effect: allow|deny, conditions: [{ field, op: eq|neq|gt|gte|lt|lte|in|contains, value }] (at most 16, all must hold) }] (at most 64), historical_events: [{ event_id, attributes: { name: null, a boolean, an exact integer, or text }, historical_decision: allow|deny, expected_outcome?: allow|deny }] (1..250) }). Every number must be an exact integer.',
   ),
+  computeTool(
+    'audit_wasm_bounds',
+    'Decode a WebAssembly module from its own bytes and refuse one that is malformed, reaches outside its memory by a fixed offset, or uses what your policy does not allow, via POST /v1/security/wasm-bounds. Read verdict (admit, refuse_malformed, refuse_bounds_violation, or refuse_policy_violation), finding_codes, and advisories. Static audit only: the module is not executed, its operand types are not checked, and an address known only at run time is not seen, so admit is not proof that the module is harmless. An answer whose receipt does not state module_executed: false is refused.',
+    'Module request ({ audit_id, module_base64 (canonical base64 of up to 128 KiB), policy?: { max_memory_pages?: 0..1024 (default 16), allow_floats? (default false), allow_indirect_calls? (default false), allow_imports? (default false), max_functions?: 1..256 (default 64) } }). Every number must be an exact integer.',
+  ),
+  computeTool(
+    'check_command_grammar',
+    'Admit a command only when its words have exactly one reading, and name the word that is unknown, left over, or attached in two ways, via POST /v1/safety/command-grammar. Read verdict (admit, unknown_token, ambiguous_attachment, unconsumed_residual, or type_mismatch), unknown_tokens, and root_derivation_count. It checks the words over the declared lexicon and nothing else: the command is not executed, and admit does not mean that it is safe to run. An answer whose receipt does not state command_executed: false is refused.',
+    'Command request ({ check_id, profile: clinical_order|industrial_command|shell_command|custom, tokens (1..32 words), root_type? and lexicon?: [{ word, types }] (1..64; both required with custom) }). The request takes no number.',
+  ),
+  computeTool(
+    'audit_model_header',
+    'Parse the raw header of a SafeTensors or GGUF file and account for every byte that the file is said to have, via POST /v1/security/model-header: overlaps, reads past the end, unexplained gaps, and hidden trailing data. Read verdict (admit, refuse_malformed_header, refuse_offset_overlap, refuse_out_of_bounds, refuse_trailing_payload, or refuse_policy_violation) and finding_codes. Send the start of the file and never the weights: the file size is taken as stated, and no weight is read. An answer whose receipt does not state weights_inspected: false is refused.',
+    'Header request ({ audit_id, format: safetensors|gguf, header_base64 (canonical base64 of 8..131072 bytes from the start of the file), declared_file_bytes (the size of the whole file), policy?: { allow_trailing_bytes? (default false), max_tensors?: 1..4096 (default 2048), max_metadata_entries?: 0..1024 (default 512), required_alignment?: a power of two up to 4096 } }). Every number must be an exact integer.',
+  ),
+  computeTool(
+    'guard_wire_frame',
+    'Read one Modbus TCP, HL7 v2 MLLP, or self-described frame to its last byte, translate the mapped fields to OPC UA encoding, and refuse a replay, via POST /v1/industrial/wire-protocol. Read verdict (admit, refuse_frame, or refuse_replay), failure_code, translated_bindings, and replay_window_after. The frame is not authenticated and nothing is sent to a device or a hospital system. Text values are reported by length and SHA-256 only, and a short one can be guessed from its digest, so the receipt of a patient message is still confidential. An answer whose receipt does not state frame_forwarded: false is refused.',
+    'Frame request ({ guard_id, profile: modbus_tcp_opcua|hl7v2_mllp|custom, frame_hex (lowercase hex of 1..4096 bytes), descriptor? (required with custom and with no other profile), replay_guard?: { sequence_number, high_water_mark, seen_bitmap_hex (16 lowercase hex) } }). Every number must be an exact integer.',
+  ),
+  computeTool(
+    'gate_dicom_phi',
+    'Find the elements of a DICOM file or header that identify a patient, a clinician, or a site, refuse the file while they are in it, and commit to its scrubbed form, via POST /v1/clinical/dicom-phi. Read verdict (admit, refuse_phi_present, refuse_malformed, or refuse_policy_violation), classification, detected_phi_tags, and scrubbed_sha256. Values are reported by length and SHA-256 only. Pixel data is not inspected, so text burned into an image is not seen. An answer whose receipt does not state pixels_inspected: false is refused.',
+    'DICOM request ({ gate_id, header_base64 (canonical base64 of 132..131072 bytes: preamble, DICM, then Explicit VR Little Endian elements), policy?: { allow_phi? (default false), max_dimension? (default 8192), max_elements? (default 4096), compute_scrub_commitment? (default true) } }). Every number must be an exact integer.',
+  ),
+  computeTool(
+    'verify_tpm_quote',
+    'Decode a raw TPM 2.0 quote, check its nonce, hash the reported registers again into its composite digest, and verify its signature where one is sent, via POST /v1/attestation/tpm-quote. Read verdict (verified, refuse_malformed_quote, refuse_nonce_mismatch, refuse_pcr_mismatch, or refuse_signature_invalid), finding_codes, signature_verified, and the clock counters. The register values, the nonce, and any key are the ones you state, and no certificate is checked, so verified does not show that the key belongs to a genuine TPM. Without a signature, verified means only that the bytes agree with each other.',
+    'Quote request ({ verify_id, attest_hex (lowercase hex of 32..2048 bytes of TPMS_ATTEST), expected_qualifying_data_hex (the nonce, 1..64 bytes), pcr_values: { "0".."23": 64 lowercase hex }, expected_pcr_indices? (1..24), signature?: { algorithm: ed25519|ecdsa_p256_sha256, public_key_hex, signature_hex } }). Every number must be an exact integer.',
+  ),
+  computeTool(
+    'gate_fhir_bundle',
+    'Check a FHIR R4 bundle for structure, its patient, encounter and medication references, the system and code of each coding of its defining codes (allergy statuses are read for their code only, and an Observation quantity with a code is checked for the UCUM system), one patient, and allergy conflicts between each MedicationStatement that is active, intended or on-hold or MedicationRequest that is active, on-hold or draft and each AllergyIntolerance whose clinicalStatus is not inactive or resolved and whose verificationStatus is not refuted or entered-in-error, and return a DetectedIssue for every conflict, via POST /v1/clinical/fhir-bundle. Read verdict (admit, review_required, or block_clinical_hazard), findings, allergy_conflicts, and detected_issues. Patient fields are named by path and never repeated, and a medicine or allergen that the published table does not name is reported as unmapped, never as safe. A DetectedIssue names what it implicates by type, bundle position and the SHA-256 of its reference, never by id or fullUrl, and no other reference or coded element is interpreted. NHS clinical-safety-aligned design (DCB0129/0160); decision-support evidence — does not replace licensed clinical judgement or constitute a CSO-approved clinical safety case.',
+    'Bundle request ({ gate_id, bundle_json (the bundle as FHIR R4 JSON text of 2..393216 characters, with 1..512 entries) }). The decimals of the bundle are read by the API from its text.',
+  ),
+  computeTool(
+    'grade_sbom_cra',
+    'Grade an SPDX or CycloneDX software bill of materials against five baseline checks for the Cyber Resilience Act, via POST /v1/supply-chain/sbom-cra. Read verdict (pass_cra_baseline, gaps_detected, or refuse_malformed), checks with the clause each one cites, worst_severity, and findings. The document is read by cursor, with no entity expanded and no DOCTYPE accepted. It grades the document submitted and is not a conformity assessment of the product.',
+    'SBOM request ({ audit_id, format: spdx_tag_value|spdx_rdf_xml|cyclonedx_json, sbom_text (at most 393216 characters), evaluated_at, policy?: { max_age_days?: 1..3650 (default 90), require_strong_hashes? (default true), require_vulnerabilities_statement? (default false) } }). Times are UTC, written 2026-12-24T12:00:00Z. Every number must be an exact integer.',
+  ),
+  computeTool(
+    'audit_proof_axioms',
+    'Check the axiom report a proof kernel exports against the axioms you allow, or scan a proof script lexically for open-goal, escape-hatch and axiom keywords and spoofed characters, via POST /v1/assurance/proof-audit. Read verdict (verified_clean, trust_hole_detected, refuse_malformed, or refuse_insufficient_evidence), audit_depth, findings, non_standard_axioms, and semantic_scope_refusal. A script is scanned lexically and is not parsed, elaborated, type checked, or run: no name is resolved and no statement is judged vacuous or proved, so verified_clean means only that none of the published keyword and character findings applies to the text. Only axiom_footprint_json, the axioms the kernel reports, shows which axioms a proof depends on; set require_kernel_footprint to have a script refused as refuse_insufficient_evidence.',
+    'Proof request ({ audit_id, profile: dependent_type_script|coq_gallina|isabelle_isar|axiom_footprint_json, source_text? (at most 262144 characters; for a script profile), footprint?: { declarations: [{ name, axioms }] (1..1024) } (for axiom_footprint_json), allowed_axioms? (1..64; default: the standard axioms), require_kernel_footprint? (default false) }). The request takes no number.',
+  ),
+  computeTool(
+    'resolve_control_evidence',
+    'Resolve declared evidence against a pinned catalog of 51 frameworks and 2,243 controls, and return readiness per framework, the gaps, and the forms that close the most of them, via POST /v1/governance/control-evidence. Read verdict (full_readiness, partial_readiness, or no_fresh_coverage), frameworks, forms_closing_gaps, and finding_codes. Readiness only: the evidence is taken as described, nothing is collected or audited, and a cross-framework link is followed one step and never chained.',
+    'Evidence request ({ frameworks (1..10 catalog framework ids), evaluated_at (not later than the time the API receives the request), submitted_evidence: [{ evidence_id, kind, sha256, collected_at, covers_controls? (<framework_id>:<control_id>), form_id? }] (at most 256), max_evidence_age_days?: 1..1825 (default 365), include_cross_framework_reuse? (default true) }). Times are UTC, written 2026-12-24T12:00:00Z. Every number must be an exact integer.',
+  ),
+  computeTool(
+    'screen_procurement_awards',
+    'Screen a table of awards for leading-digit, concentration, repeat-winner, recompete, split-below-threshold, connected-supplier, and duplicate-invoice signals in exact integers, via POST /v1/finance/procurement-screen. Read verdict (low_signal, elevated_review, or high_signal_review), signals, composite_risk_score, and the figures behind each signal. A statistical screen of the submitted rows, not a finding of collusion or fraud: every signal has innocent explanations, and any review it suggests is for a qualified human auditor.',
+    'Screen request ({ screen_id, currency (ISO 4217 in capitals), records: [{ invoice_id, vendor_id, amount_minor_units, award_seq, is_recompete, connected_group? }] (10..512, at most 64 vendors), approval_threshold_minor_units? }). Every number must be an exact integer.',
+  ),
+  computeTool(
+    'monitor_optimality_drift',
+    'Run an exact two-sided CUSUM drift monitor over reported residuals, or check a primal and dual certificate for a linear program, or both, in arbitrary-precision integers, via POST /v1/compute/optimality-drift. Read verdict (within_bounds, drift_or_gap_detected, or infeasible_certificate), the cusum trip and peaks, the lp certificate_status and duality_gap, and finding_codes. It works on the figures reported and solves nothing: the residuals and the certificate are taken as stated.',
+    'Monitor request ({ monitor_id, mode: cusum_drift|lp_optimality|combined, cusum?: { baseline, slack, drift_threshold, intrusion_threshold?, scale_denom?, observations: [{ seq, residual, intrusion? }] (1..256) } (with cusum_drift and combined), lp?: { c, b, a_rows, x, y (at most 32 variables and 32 constraints), scale_denom?, max_duality_gap? } (with lp_optimality and combined) }). Every number must be an exact integer.',
+  ),
+  computeTool(
+    'reconcile_shadow_ai',
+    'Reconcile the AI systems you declare with the traffic you observed, and list undeclared providers, retired or suspended use, unapproved models and regions, expired attestations, and silent systems, via POST /v1/governance/shadow-reconcile. Read verdict (reconciled_clean, drift_detected, or shadow_exposure_detected), the request counts and shares, diff_entries, and reconciliation_digest. It is exactly as complete as the telemetry submitted: traffic that was never captured cannot appear, so reconciled_clean is not proof that no other use exists. The receipt repeats only provider slugs, DNS host names, model tokens, system ids, regions and times, never an event_id or an actor_hash.',
+    'Reconciliation request ({ reconciliation_id, evaluated_at, declared_systems: [{ system_id, provider (a lower-case slug), endpoint_host (a DNS host name, never an IP address), approved_models, allowed_regions, status: active|retired|suspended, attestation_expires_at? }] (at most 128), observed_events: [{ event_id, provider, endpoint_host, request_count, observed_at, model?, region?, actor_hash? }] (1..512) }). Times are UTC, written 2026-12-24T12:00:00Z. Every number must be an exact integer.',
+  ),
+  computeTool(
+    'assemble_board_pack',
+    'Assemble a sealed or provisional board assurance pack for one calendar month from clause observations, fleet coverage, and negative-space declarations, via POST /v1/governance/board-assurance. Read verdict (evidenced_within_stated_coverage, provisional_within_stated_coverage, gaps_or_blind_spots_recorded, or refuse_incomplete_evidence), sealed, clauses, coverage, and finding_codes. A green mark over an incomplete denominator is refused and counted as rejected_evidenced in clause_summary, a refused pack carries a refused footer and is never sealed, the current month stays provisional, and the pack is an evidence artifact for the stated coverage, never a certification.',
+    'Pack request ({ organisation_id, period (YYYY-MM, not after the month of evaluated_at), evaluated_at (not later than the time the API receives the request), audience_tier: board|reviewer|developer, coverage: { assessed_hosts, total_fleet_hosts, going_dark_hosts, blind_spots: [{ scope, reason }] }, clause_observations: [{ clause_id, framework_id, status: evidenced|partially_evidenced|not_assessed|gap_observed, observed_units, total_units, not_assessed_reason? }] (1..64), negative_space_declarations: [{ constraint_id, category, statement, backing_reference?, theorem_ref? }] (at most 64) }). Every number must be an exact integer.',
+  ),
 ]);
 
 // Ledger identifiers accepted by verify_tape_offline, with the ledger_type each one implies.
@@ -1003,7 +1073,7 @@ export function getPrompt(name, args = {}) {
             '1. Read presencis://openapi and the relevant presencis://schemas/{ai-bom,cbom,vsbom,living-vsbom,bom-composition} resource.',
             '2. Verify the target BOM file using verify_bom (pass raw_json when validating CycloneDX or SPDX files so exact file bytes bind the inventory Merkle root).',
             '3. Generate a pipeline job that runs "npx -y @presencis/mcp verify-bom <path>" (or preinstalled "presencis-mcp verify-bom <path>"), saves the dual-signed Ed25519 + ML-DSA-65 receipt as a build artifact, and fails the pipeline if exit code != 0.',
-            '4. Keep PRESENCIS_API_KEY strictly in CI secrets (optional for public sandbox, required for higher quotas or Living VSBOM ratchet appends via ratchet-append).',
+            '4. Keep PRESENCIS_API_KEY strictly in CI secrets (optional for public sandbox; a key is metered by its own allowance instead of the anonymous 25 attempted calls a day, and is required for Living VSBOM ratchet appends via ratchet-append).',
           ].join('\n'),
         },
       }],
@@ -1456,6 +1526,34 @@ export async function dispatchTool(client, name, args) {
       return client.verifyLicence(params.document);
     case 'replay_policy':
       return client.replayPolicy(params.document);
+    case 'audit_wasm_bounds':
+      return client.auditWasmBounds(params.document);
+    case 'check_command_grammar':
+      return client.checkCommandGrammar(params.document);
+    case 'audit_model_header':
+      return client.auditModelHeader(params.document);
+    case 'guard_wire_frame':
+      return client.guardWireFrame(params.document);
+    case 'gate_dicom_phi':
+      return client.gateDicomPhi(params.document);
+    case 'verify_tpm_quote':
+      return client.verifyTpmQuote(params.document);
+    case 'gate_fhir_bundle':
+      return client.gateFhirBundle(params.document);
+    case 'grade_sbom_cra':
+      return client.gradeSbomCra(params.document);
+    case 'audit_proof_axioms':
+      return client.auditProofAxioms(params.document);
+    case 'resolve_control_evidence':
+      return client.resolveControlEvidence(params.document);
+    case 'screen_procurement_awards':
+      return client.screenProcurementAwards(params.document);
+    case 'monitor_optimality_drift':
+      return client.monitorOptimalityDrift(params.document);
+    case 'reconcile_shadow_ai':
+      return client.reconcileShadowAi(params.document);
+    case 'assemble_board_pack':
+      return client.assembleBoardPack(params.document);
     default:
       return null;
   }

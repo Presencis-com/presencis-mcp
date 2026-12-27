@@ -114,6 +114,34 @@ Commands (Stateless Compute — no API key required; anything returned beside th
                                       (needs a connection; valid proves the issuer only if you already held its key)
   replay-policy <file|->              POST /v1/compute/policy-replay + offline signature check
                                       (speaks for the submitted events; no rule is put into use)
+  audit-wasm-bounds <file|->          POST /v1/security/wasm-bounds + offline signature check
+                                      (static audit; the module is not executed)
+  check-command-grammar <file|->      POST /v1/safety/command-grammar + offline signature check
+                                      (checks the words over the lexicon; nothing is executed)
+  audit-model-header <file|->         POST /v1/security/model-header + offline signature check
+                                      (send the start of the file; no weight is read)
+  guard-wire-frame <file|->           POST /v1/industrial/wire-protocol + offline signature check
+                                      (nothing is authenticated or forwarded to a device)
+  gate-dicom-phi <file|->             POST /v1/clinical/dicom-phi + offline signature check
+                                      (pixel data is not inspected)
+  verify-tpm-quote <file|->           POST /v1/attestation/tpm-quote + offline signature check
+                                      (registers, nonce, and key as stated; no certificate is checked)
+  gate-fhir-bundle <file|->           POST /v1/clinical/fhir-bundle + offline signature check
+                                      (decision-support evidence; does not replace clinical judgement)
+  grade-sbom-cra <file|->             POST /v1/supply-chain/sbom-cra + offline signature check
+                                      (grades the document; not a conformity assessment)
+  audit-proof-axioms <file|->         POST /v1/assurance/proof-audit + offline signature check
+                                      (lexical audit; no proof is checked or run)
+  resolve-control-evidence <file|->   POST /v1/governance/control-evidence + offline signature check
+                                      (readiness only; the evidence is taken as described)
+  screen-procurement-awards <file|->  POST /v1/finance/procurement-screen + offline signature check
+                                      (a statistical screen, not a finding of fraud)
+  monitor-optimality-drift <file|->   POST /v1/compute/optimality-drift + offline signature check
+                                      (exact integers over the figures reported)
+  reconcile-shadow-ai <file|->        POST /v1/governance/shadow-reconcile + offline signature check
+                                      (as complete as the telemetry submitted)
+  assemble-board-pack <file|->        POST /v1/governance/board-assurance + offline signature check
+                                      (evidence for the stated coverage, never a certification)
 
 Commands (Repository Audit — no API key required):
   audit [dir] [--offline] [--format json|text] [--out <file>] [--ci] [--write-ci [--force]] [--scan-user-mcp]

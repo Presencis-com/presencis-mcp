@@ -10,7 +10,7 @@ import {
   loadBundledWasm,
 } from '@presencis/verify/node';
 
-export const PACKAGE_VERSION = '0.9.0';
+export const PACKAGE_VERSION = '0.10.1';
 export const WASM_BYTES = 128_499;
 export const WASM_SHA256 = '523cf4ee412363ed66595c11b78b08836f58504d069dc6fd1eeb9d21e1314d71';
 export const SIGNING_DOMAIN = 'presencis-verify-api-v1:';
@@ -426,13 +426,20 @@ function withinWindow(key, body) {
   return true;
 }
 
-// The commerce and agent receipts, by the schema that each kind is published under. Each of them states both members of its
-// grade.
+// The commerce, agent, parser and assurance receipts, by the schema that each kind is published under. Each of them states both
+// members of its grade. Same table as the browser verifier.
 const GRADED_SCHEMAS = new Map([
   ['commerce_margin', 'presencis-commerce-margin-v1'], ['decimal_migration', 'presencis-decimal-migration-v1'],
   ['agent_shield', 'presencis-agent-shield-v1'], ['causal_undo', 'presencis-causal-undo-v1'],
   ['decision_arbiter', 'presencis-decision-arbiter-v1'], ['token_diet', 'presencis-token-diet-v1'],
   ['licence_verify', 'presencis-licence-verify-v1'], ['policy_replay', 'presencis-policy-replay-v1'],
+  ['wasm_bounds_gate', 'presencis-wasm-bounds-v1'], ['command_grammar_guard', 'presencis-command-grammar-v1'],
+  ['model_header_audit', 'presencis-model-header-v1'], ['wire_protocol_guard', 'presencis-wire-protocol-v1'],
+  ['dicom_phi_gate', 'presencis-dicom-phi-v1'], ['tpm_quote_verify', 'presencis-tpm-quote-v1'],
+  ['fhir_bundle_gate', 'presencis-fhir-bundle-v1'], ['sbom_cra_rubric', 'presencis-sbom-cra-v1'],
+  ['proof_axiom_audit', 'presencis-proof-audit-v1'], ['control_evidence_resolve', 'presencis-control-evidence-v1'],
+  ['procurement_screen_stateless', 'presencis-procurement-screen-v1'], ['optimality_drift_monitor', 'presencis-optimality-drift-v1'],
+  ['shadow_reconcile_diff', 'presencis-shadow-reconcile-v1'], ['board_assurance_pack', 'presencis-board-assurance-v1'],
 ]);
 // The four tiers published in OpenAPI that such a receipt may name. Only licensed_tier1 may state production_audit_eligible: true.
 const GRADED_TIERS = ['public_sandbox', 'sandbox_key', 'test_billing_sandbox', 'licensed_tier1'];
@@ -1071,6 +1078,11 @@ const ALWAYS_FALSE = new Map([
   ['token_diet', ['content_read', 'content_forwarded']],
   ['licence_verify', ['revocation_list_consulted']],
   ['policy_replay', ['rules_promoted']],
+  ['wasm_bounds_gate', ['module_executed']],
+  ['command_grammar_guard', ['command_executed']],
+  ['model_header_audit', ['weights_inspected']],
+  ['wire_protocol_guard', ['frame_forwarded']],
+  ['dicom_phi_gate', ['pixels_inspected']],
 ]);
 
 // How the members of a receipt of each kind must agree with each other, whatever was asked. An emergency never reaches the
@@ -1287,9 +1299,10 @@ const sharedBy = (left, right) => left.filter((entry) => right.includes(entry)).
 // An undo plan carries the digest of its own five parts, taken under a prefix that is used for nothing else.
 const UNDO_PLAN_DOMAIN = 'presencis/causal-undo-plan/v1\0';
 
-// Every integer that a commerce or agent receipt states, with its published range. The rules below compare most of these members
-// with each other, and a few are compared with nothing. In a comparison true counts as 1 and text as the number it spells, so each
-// member is also held to its own type and range. The ranges follow the published OpenAPI 3.1 contract, and the tests compare them.
+// Every integer that a commerce, agent, parser, or assurance receipt states, with its published range. The rules below compare most
+// of these members with each other, and a few are compared with nothing. In a comparison true counts as 1 and text as the number it
+// spells, so each member is also held to its own type and range. The ranges follow the published OpenAPI 3.1 contract, and the tests
+// compare them. RECEIPT_INTEGERS is the same text as in the browser playground, and the tests compare that too.
 const integerFrom = (least, most) => (value) => Number.isSafeInteger(value) && value >= least && value <= most;
 const orNull = (holds) => (value) => value === null || holds(value);
 const isShare = integerFrom(0, 10_000);
@@ -1305,6 +1318,230 @@ const isUndoCount = integerFrom(0, 200);
 const isCitationCount = integerFrom(0, 128);
 const isDietTotal = integerFrom(0, 768_000_000_000);
 const isEventCount = integerFrom(0, 250);
+// Whether a signed list holds exactly the expected values, in their order, and so does every list in it.
+const sameValues = (signed, expected) => Array.isArray(signed) && signed.length === expected.length &&
+  expected.every((value, index) => (Array.isArray(value) ? sameValues(signed[index], value) : signed[index] === value));
+// Whether a signed list holds each of the expected values once, in any order, and nothing else.
+const sameSet = (left, right) => isListOf(left, new Set(left).size) && left.length === new Set(right).size && right.every((value) => left.includes(value));
+// The finding codes of the parser and assurance receipts, in the order in which each API lists them and grouped by the
+// verdict that they lead to. Same tables as the API publishes, so a code that a receipt has no word for contradicts it.
+const WASM_MALFORMED = [
+  'bad_magic', 'unsupported_version', 'module_truncated', 'leb128_invalid', 'section_unknown', 'section_order_invalid',
+  'section_extent_mismatch', 'section_malformed', 'limits_invalid', 'index_out_of_range', 'function_count_mismatch',
+  'alignment_invalid', 'malformed_bytecode',
+];
+const WASM_BOUNDS = ['memory_bounds_exceeded', 'data_segment_out_of_bounds', 'element_segment_out_of_bounds'];
+const WASM_POLICY = [
+  'unsupported_feature', 'imports_disallowed', 'function_limit_exceeded', 'memory_limit_exceeded', 'floats_disallowed',
+  'indirect_call_disallowed', 'nesting_limit_exceeded',
+];
+const WASM_FINDINGS = [...WASM_MALFORMED, ...WASM_BOUNDS, ...WASM_POLICY];
+const WASM_ADVISORIES = ['leb128_overlong'];
+const HEADER_MALFORMED = [
+  'header_truncated', 'header_exceeds_file', 'header_length_invalid', 'header_json_invalid', 'bad_magic', 'unsupported_version',
+  'metadata_invalid', 'alignment_invalid', 'tensor_entry_invalid', 'duplicate_name', 'tensor_size_mismatch', 'tensor_size_overflow',
+];
+const HEADER_POLICY = ['tensor_type_unsupported', 'tensor_limit_exceeded', 'metadata_limit_exceeded', 'tensor_misaligned'];
+const HEADER_FINDINGS = [
+  ...HEADER_MALFORMED, 'tensor_offset_overlap', 'tensor_out_of_bounds', 'unaccounted_gap_bytes', 'trailing_payload_bytes', ...HEADER_POLICY,
+];
+// The first line with a code that was found names the verdict. A hole between two tensors makes the header malformed.
+const HEADER_VERDICTS = [
+  ['refuse_malformed_header', HEADER_MALFORMED], ['refuse_offset_overlap', ['tensor_offset_overlap']],
+  ['refuse_out_of_bounds', ['tensor_out_of_bounds']], ['refuse_malformed_header', ['unaccounted_gap_bytes']],
+  ['refuse_trailing_payload', ['trailing_payload_bytes']], ['refuse_policy_violation', HEADER_POLICY],
+];
+const WIRE_FAILURES = [
+  'frame_truncated', 'literal_mismatch', 'length_mismatch', 'value_out_of_range', 'delimiter_missing', 'trailing_bytes', 'unknown_message',
+  'replay_detected',
+];
+const WIRE_CODECS = ['text', 'opcua_byte', 'opcua_uint16', 'opcua_uint16_array'];
+const DICOM_MALFORMED = ['bad_preamble', 'element_truncated', 'unknown_vr', 'element_malformed', 'element_order_invalid', 'geometry_invalid'];
+const DICOM_PHI = ['phi_tag_present', 'private_tag_present', 'opaque_value_present', 'preamble_not_empty'];
+const DICOM_POLICY = ['unsupported_encoding', 'undefined_length', 'sequence_nesting_exceeded', 'element_limit_exceeded', 'dimension_exceeds_policy'];
+const DICOM_FINDINGS = [...DICOM_MALFORMED, ...DICOM_PHI, ...DICOM_POLICY];
+const MAX_REPORTED_PHI_TAGS = 64;
+const QUOTE_MALFORMED = [
+  'bad_magic', 'wrong_attest_type', 'quote_truncated', 'field_length_invalid', 'clock_safe_invalid', 'pcr_selection_invalid',
+  'pcr_bank_unsupported', 'pcr_digest_length_invalid', 'trailing_bytes',
+];
+const QUOTE_PCR = ['empty_pcr_selection', 'pcr_selection_mismatch', 'missing_pcr_value', 'pcr_digest_mismatch'];
+const QUOTE_FINDINGS = [...QUOTE_MALFORMED, 'qualifying_data_mismatch', ...QUOTE_PCR, 'signature_invalid'];
+// Only a quote that came with no signature may say so, and it has to.
+const UNSIGNED_QUOTE_WORDS = 'without an attestation key signature';
+const FHIR_HAZARDS = [
+  'bundle_type_invalid', 'total_inconsistent', 'duplicate_full_url', 'duplicate_resource_id', 'resource_id_invalid', 'subject_missing',
+  'dangling_reference', 'reference_type_mismatch', 'contained_patient_resource', 'mixed_patient_bundle', 'allergy_medication_conflict',
+];
+const FHIR_ADVISORIES = [
+  'allergy_class_caution', 'code_missing', 'coding_missing', 'coding_system_missing', 'coding_code_missing', 'coding_system_placeholder',
+  'coding_system_unrecognized', 'unit_system_unrecognized', 'medication_unmapped', 'allergen_unmapped', 'phi_present',
+  'uninterpreted_resource_type',
+];
+const FHIR_FINDINGS = [...FHIR_HAZARDS, ...FHIR_ADVISORIES];
+export const FHIR_RESOURCE_COUNTS = [
+  'Patient', 'Encounter', 'AllergyIntolerance', 'Condition', 'Observation', 'MedicationStatement', 'MedicationRequest', 'DiagnosticReport',
+  'DocumentReference', 'Composition', 'supporting', 'other',
+];
+const MAX_FINDING_PATHS = 16;
+// A DetectedIssue names what it implicates by type, bundle position and the SHA-256 of its reference, the medicine first and the
+// allergy second, and never by an id or a fullUrl, which are text that the sender chose. The identifier holds exactly a system and
+// a digest, and nothing else.
+const FHIR_MEDICATION_TYPES = ['MedicationStatement', 'MedicationRequest'];
+const FHIR_REFERENCE_DIGEST_SYSTEM = 'urn:presencis:ref-sha256';
+const isReferenceDigest = (identifier) => isPlainObject(identifier) && sameValues(Object.keys(identifier).sort(), ['system', 'value']) &&
+  identifier.system === FHIR_REFERENCE_DIGEST_SYSTEM && isLowerHex(identifier.value, 64);
+const implicatesByPosition = (implicated, conflict) => isListOf(implicated, 2) &&
+  implicated.every((reference) => isPlainObject(reference) && sameValues(Object.keys(reference).sort(), ['display', 'identifier', 'type']) &&
+    isReferenceDigest(reference.identifier)) &&
+  FHIR_MEDICATION_TYPES.includes(implicated[0].type) && implicated[0].display === `entry[${conflict.medication_entry}]` &&
+  implicated[1].type === 'AllergyIntolerance' && implicated[1].display === `entry[${conflict.allergy_entry}]`;
+const SBOM_MALFORMED = [
+  'xml_doctype_refused', 'xml_entity_refused', 'xml_malformed', 'xml_namespace_unbound', 'xml_limit_exceeded', 'spdx_document_missing',
+  'tag_value_malformed', 'json_malformed', 'cyclonedx_structure_invalid', 'unsupported_spec_version', 'component_limit_exceeded',
+];
+const SBOM_GAPS = [
+  'creation_time_missing', 'creation_time_invalid', 'creation_time_in_future', 'sbom_stale', 'sbom_ageing', 'no_components',
+  'license_missing', 'vulnerability_statement_missing', 'supplier_missing', 'strong_hash_missing', 'weak_hash_only', 'hash_value_invalid',
+];
+const SBOM_FINDINGS = [...SBOM_MALFORMED, ...SBOM_GAPS];
+// The five baseline checks in their order, each with the clause it cites and, for the checks over components, the finding that
+// counts what it misses and the percentage of components past which a gap is a warning.
+const CRA_CHECKS = [
+  ['B1', 'CRA Art. 13(3)'], ['B2', 'CRA Art. 13(5)', 'license_missing', 50], ['B3', 'CRA Art. 13(9)'],
+  ['B4', 'prEN 40000-1-3 PRE-7-RQ-03', 'supplier_missing', 30], ['B4b', 'prEN 40000-1-3 PRE-7-RQ-07', 'strong_hash_missing', 20],
+];
+const CHECK_SEVERITIES = ['ok', 'info', 'warning', 'error'];
+const PROOF_MALFORMED = [
+  'unclosed_comment', 'unclosed_string', 'unclosed_cartouche', 'unclosed_symbol', 'unbalanced_comment_close', 'comment_nesting_exceeded',
+  'token_limit_exceeded',
+];
+const PROOF_HOLES = [
+  'bidi_control_character', 'zero_width_character', 'mixed_script_identifier', 'confusable_keyword', 'incomplete_proof', 'escape_hatch',
+  'axiom_declared', 'non_standard_axiom', 'sorry_axiom_used',
+];
+const PROOF_FINDINGS = [...PROOF_MALFORMED, ...PROOF_HOLES];
+const PROOF_SCRIPT_PROFILES = ['dependent_type_script', 'coq_gallina', 'isabelle_isar'];
+const MAX_PROOF_FINDINGS = 256;
+// A script is only scanned, and says what it leaves to the kernel in these words.
+const PROOF_SEMANTIC_SCOPE_REFUSAL = 'Not checked for a script: the full names of axioms and declarations, which axioms each declaration depends on, and whether any statement is proved or vacuous. These depend on scope and elaboration that only the proof kernel performs, and need its exported axiom report, sent as axiom_footprint_json.';
+const CONTROL_FINDINGS = [
+  'unsatisfied_controls', 'partial_controls', 'expired_only_controls', 'expired_evidence', 'evidence_kind_mismatch', 'unlinked_evidence',
+];
+const CONTROL_STATUSES = ['satisfied', 'partial', 'expired_only', 'unsatisfied'];
+const CONTROL_CATALOG = { sha256: 'c967fb921a1a6863e64992941649c4b1b91547d1e932e9c6346c0d442d6f579c', frameworks: 51, controls: 2243 };
+export const PROCUREMENT_SIGNALS = [
+  'benford_nonconforming', 'benford_marginal', 'highly_concentrated', 'moderately_concentrated', 'consecutive_award_streak',
+  'low_recompete_rate', 'split_threshold_clustering', 'connected_suppliers', 'duplicate_invoice_id',
+];
+export const STRONG_SIGNALS = ['benford_nonconforming', 'highly_concentrated', 'split_threshold_clustering', 'connected_suppliers', 'duplicate_invoice_id'];
+export const BENFORD_EXPECTED_PU = [3010, 1761, 1249, 969, 792, 669, 580, 512, 458];
+const OPTIMALITY_FINDINGS = [
+  'cusum_positive_drift', 'cusum_negative_drift', 'subspace_intrusion', 'primal_negative', 'primal_infeasible', 'dual_negative',
+  'dual_infeasible', 'negative_duality_gap', 'duality_gap_exceeded', 'complementary_slackness_violated',
+];
+const INFEASIBLE_FINDINGS = ['primal_negative', 'primal_infeasible', 'dual_negative', 'dual_infeasible', 'negative_duality_gap'];
+export const SHADOW_FINDINGS = [
+  'undeclared_shadow_provider', 'retired_or_suspended_active', 'unapproved_model_drift', 'unapproved_region_drift', 'expired_attestation_active',
+];
+export const SHADOW_ADVISORIES = ['silent_declared_system', 'model_unreported', 'region_unreported'];
+export const MAX_DIFF_ENTRIES = 256;
+// The forms that a reconciliation may repeat. None of them holds a space or an @, and a host has to end in a label that begins
+// with a letter. No identifier that it repeats holds an IP address literal anywhere in it, by the test that the API applies: no
+// four groups of one to three digits joined by dots, no "::", and no eight groups of one to four hex digits joined by colons.
+const SHADOW_PROVIDER_RE = /^[a-z0-9][a-z0-9._-]{0,63}$/;
+const SHADOW_HOST_RE = /^(?=.{1,253}$)[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?(?:\.[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)*\.[a-z](?:[a-z0-9-]{0,61}[a-z0-9])?$/;
+const SHADOW_MODEL_RE = /^[A-Za-z0-9][A-Za-z0-9._:/-]{0,95}$/;
+const SHADOW_IDENTIFIER_RE = /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/;
+const matching = (pattern, value) => typeof value === 'string' && pattern.test(value);
+const SHADOW_IPV4_RE = /[0-9]{1,3}(?:\.[0-9]{1,3}){3}/;
+const SHADOW_IPV6_FULL_RE = /[0-9A-Fa-f]{1,4}(?::[0-9A-Fa-f]{1,4}){7}/;
+const isIpAddressLiteral = (value) => typeof value === 'string' &&
+  (SHADOW_IPV4_RE.test(value) || value.includes('::') || SHADOW_IPV6_FULL_RE.test(value));
+// A value of the published form that holds no IP address literal.
+const echoable = (pattern, value) => matching(pattern, value) && !isIpAddressLiteral(value);
+// The subject of a difference entry, in the one form that its finding allows.
+const SHADOW_SUBJECTS = {
+  undeclared_shadow_provider: (subject) => subject === null,
+  retired_or_suspended_active: (subject) => subject === 'retired' || subject === 'suspended',
+  unapproved_model_drift: (subject) => echoable(SHADOW_MODEL_RE, subject),
+  unapproved_region_drift: (subject) => echoable(SHADOW_IDENTIFIER_RE, subject),
+  expired_attestation_active: (subject) => typeof subject === 'string' && Number.isFinite(timestamp(subject)),
+};
+export const BOARD_FINDINGS = [
+  'fake_green_denominator_mismatch', 'unexplained_not_assessed_clause', 'gap_observed_clause', 'partially_evidenced_clause',
+  'not_assessed_clause', 'blind_spot_declared', 'going_dark_hosts', 'unassessed_fleet_hosts', 'zero_fleet_denominator',
+];
+export const CLAUSE_STATUSES = ['evidenced', 'partially_evidenced', 'not_assessed', 'gap_observed'];
+export const VALIDATED_CLAUSE_STATES = ['validated_evidenced', 'rejected_evidenced', 'partially_evidenced', 'not_assessed', 'gap_observed'];
+export const BOARD_TIER_FIELDS = {
+  board: ['constraint_id', 'category', 'statement'],
+  reviewer: ['constraint_id', 'category', 'statement', 'backing_reference'],
+  developer: ['constraint_id', 'category', 'statement', 'backing_reference', 'theorem_ref'],
+};
+// A pack never claims more than this, and never uses the word below in anything it says. Its envelope, which signing and metering
+// add, is not what it says: the API holds the same members to the same rule before it signs.
+const BOARD_CLAIM_CEILING = 'continuously-evidenced';
+const FORBIDDEN_CLAIM_WORD = 'compliant';
+const BOARD_ENVELOPE_FIELDS = [
+  'kind', 'schema', 'doc_sha256', 'tenant_id', 'key_id', 'observed_at', 'receipt_sha256', 'signatures', 'signature_ed25519',
+  'signature_mldsa65', 'attestation_tier', 'production_audit_eligible',
+];
+const boardContentText = (receipt) => JSON.stringify(Object.fromEntries(Object.entries(receipt)
+  .filter(([name]) => !BOARD_ENVELOPE_FIELDS.includes(name)))).toLowerCase();
+// The footer of each state of a pack: sealed, provisional, and refused.
+const BOARD_FOOTERS = {
+  sealed: 'This report is a sealed evidence artifact. It demonstrates what was continuously observed and evidenced during the period, within the stated coverage. It is not a compliance certification, and absence of detection within an unassessed scope is not evidence of absence.',
+  provisional: 'Provisional open-month evidence preview — not yet sealed. It demonstrates what was continuously observed and evidenced during the period, within the stated coverage. It is not a compliance certification, and absence of detection within an unassessed scope is not evidence of absence.',
+  refused: 'Refused evidence pack — not sealed. One or more clauses submitted as evidenced failed coverage-denominator validation. This receipt records the refusal and is not a compliance certification.',
+};
+const byCodePoint = (left, right) => (left < right ? -1 : left > right ? 1 : 0);
+// The codes of a list that a receipt names, in the order of the list, and the first verdict whose codes it names.
+const inOrder = (codes, list) => sameValues(codes, list.filter((code) => codes.includes(code)));
+const namesAny = (codes, list) => list.some((code) => codes.includes(code));
+const isText = (value) => typeof value === 'string' && value !== '';
+const isFlag = (value) => typeof value === 'boolean';
+const ascending = (list) => list.every((value, index) => index === 0 || list[index - 1] < value);
+// A digest that the receipt may leave out, with null.
+const isDigestOrNull = (value) => value === null || isLowerHex(value, 64);
+// Exact decimal text of a count, as the API writes the totals that can pass 2^53.
+const COUNT_TEXT_RE = /^(?:0|[1-9][0-9]*)$/;
+const bigOf = (text) => (typeof text === 'string' && COUNT_TEXT_RE.test(text) ? BigInt(text) : NaN);
+const shareOf = (part, whole) => (whole === 0n ? 0 : Number((part * 10_000n) / whole));
+const isModuleCount = integerFrom(0, 131_072);
+const isMemoryPages = integerFrom(0, 65_536);
+const isFileBytes = integerFrom(0, 10_000_000_000_000);
+const isTensorCount = integerFrom(0, 4_096);
+const isFhirCount = integerFrom(0, 512);
+const isSignedCount = integerFrom(0, 4_294_967_295);
+const isScaleDenom = integerFrom(1, 1_000_000_000_000);
+const isClauseCount = integerFrom(0, 64);
+const isSystemCount = integerFrom(0, 128);
+const itemsOf = (list) => list.map((value) => ({ value }));
+const inTextOrder = (list) => list.every((value, index) => typeof value === 'string' && (index === 0 || list[index - 1] <= value));
+const DICOM_TAG_RE = /^\([0-9A-F]{4},[0-9A-F]{4}\)$/;
+const EVEN_HEX_RE = /^(?:[0-9a-f]{2})+$/;
+const SIGNED_TEXT_RE = /^-?(?:0|[1-9][0-9]*)$/;
+const signedOf = (text) => (typeof text === 'string' && SIGNED_TEXT_RE.test(text) && text !== '-0' ? BigInt(text) : NaN);
+const OPTIMALITY_MODES = ['cusum_drift', 'lp_optimality', 'combined'];
+const TRIP_CAUSES = ['subspace_intrusion', 'residual_drift'];
+// The first instant of a month written YYYY-MM, and the first instant of the month after it.
+const monthOf = (period) => {
+  const match = /^(\d{4})-(\d{2})$/.exec(period);
+  if (!match) return [null, null];
+  const [year, month] = [Number(match[1]), Number(match[2])];
+  return [Date.UTC(year, month - 1, 1), Date.UTC(year, month, 1)].map((ms) => new Date(ms).toISOString());
+};
+// Largest-remainder basis points: each share is its exact quotient rounded down, or up by one, the shares make 10,000, and no share
+// that was rounded down had a larger remainder than one that was rounded up.
+const sharesHold = (spend, shares) => {
+  const whole = spend.reduce((sum, amount) => sum + amount, 0n);
+  const parts = spend.map((amount) => (10_000n * amount) / whole);
+  const rests = spend.map((amount) => (10_000n * amount) % whole);
+  const raised = shares.map((share, index) => BigInt(share) - parts[index]);
+  return shares.reduce((sum, share) => sum + share, 0) === 10_000 && raised.every((step) => step === 0n || step === 1n) &&
+    raised.every((step, index) => step === 0n || rests.every((rest, other) => raised[other] === 1n || rest <= rests[index]));
+};
 // Each row gives the objects that a receipt holds at one place, and the integers in every one of them.
 const RECEIPT_INTEGERS = new Map([
   ['commerce_margin', [
@@ -1391,6 +1628,137 @@ const RECEIPT_INTEGERS = new Map([
     }],
     [(receipt) => [receipt.allow_to_deny_flips, receipt.deny_to_allow_flips], { count: isEventCount }],
     [(receipt) => receipt.rule_matches, { matched_event_count: isEventCount }],
+  ]],
+  ['wasm_bounds_gate', [
+    [(receipt) => [receipt], {
+      module_bytes: integerFrom(1, 131_072), section_count: isModuleCount, function_count: isModuleCount, import_count: isModuleCount,
+      export_count: isModuleCount, memory_op_count: isModuleCount, indirect_call_count: isModuleCount,
+      declared_memory_pages_min: orNull(isMemoryPages), declared_memory_pages_max: orNull(isMemoryPages),
+    }],
+    [(receipt) => [receipt.policy], { max_memory_pages: integerFrom(0, 1_024), max_functions: integerFrom(1, 256) }],
+  ]],
+  ['command_grammar_guard', [
+    [(receipt) => [receipt], { token_count: integerFrom(1, 32), unknown_token_count: integerFrom(0, 32), root_derivation_count: integerFrom(0, 2) }],
+    [(receipt) => itemsOf(receipt.unknown_tokens), { value: integerFrom(0, 31) }],
+  ]],
+  ['model_header_audit', [
+    [(receipt) => [receipt], {
+      declared_file_bytes: integerFrom(1, 10_000_000_000_000), header_bytes_parsed: integerFrom(0, 131_072),
+      data_offset_base: orNull(integerFrom(0, 8_589_934_592)), tensor_count: isTensorCount, metadata_entry_count: integerFrom(0, 1_024),
+      accounted_tensor_bytes: orNull(isFileBytes), gap_bytes: orNull(isFileBytes), trailing_bytes: orNull(isFileBytes),
+      overlap_count: orNull(isTensorCount), out_of_bounds_count: orNull(isTensorCount),
+    }],
+    [(receipt) => [receipt.policy], {
+      max_tensors: integerFrom(1, 4_096), max_metadata_entries: integerFrom(0, 1_024),
+      required_alignment: orNull((value) => integerFrom(1, 4_096)(value) && (value & (value - 1)) === 0),
+    }],
+  ]],
+  ['wire_protocol_guard', [
+    [(receipt) => [receipt], { frame_bytes: integerFrom(1, 4_096), fields_parsed: integerFrom(0, 4_096) }],
+    [(receipt) => (receipt.message_metadata === null ? [] : [receipt.message_metadata]), { segment_count: integerFrom(4, 64) }],
+    [(receipt) => receipt.translated_bindings, { value_bytes: integerFrom(0, 4_100), scalar_value: orNull(integerFrom(0, 65_535)) }],
+    [(receipt) => (receipt.replay_window_after === null ? [] : [receipt.replay_window_after]), { high_water_mark: isSignedCount }],
+  ]],
+  ['dicom_phi_gate', [
+    [(receipt) => [receipt], {
+      input_bytes: integerFrom(132, 131_072), element_count: integerFrom(0, 4_096), phi_tag_count: integerFrom(0, 4_096),
+      private_tag_count: integerFrom(0, 4_096), bytes_zeroized: orNull(integerFrom(0, 131_072)),
+    }],
+    [(receipt) => [receipt.policy], { max_dimension: integerFrom(1, 65_535), max_elements: integerFrom(1, 4_096) }],
+    [(receipt) => [receipt.geometry], Object.fromEntries(['rows', 'columns', 'samples_per_pixel', 'bits_allocated', 'bits_stored']
+      .map((name) => [name, orNull(integerFrom(0, 65_535))]))],
+    [(receipt) => receipt.detected_phi_tags, { value_bytes: integerFrom(1, 131_072) }],
+  ]],
+  ['tpm_quote_verify', [
+    [(receipt) => [receipt], {
+      pcr_hash_alg: orNull(integerFrom(0, 65_535)), clock_reset_count: orNull(isSignedCount), clock_restart_count: orNull(isSignedCount),
+    }],
+    [(receipt) => itemsOf(receipt.selected_pcr_indices), { value: integerFrom(0, 31) }],
+  ]],
+  ['fhir_bundle_gate', [
+    [(receipt) => [receipt], {
+      entry_count: isFhirCount, patient_count: isCount, references_checked: isCount, dangling_reference_count: isCount,
+      coded_element_count: isCount, allergies_screened: isCount, medications_screened: isCount, phi_fields_detected: isCount,
+      phi_reference_fields_detected: isCount,
+    }],
+    [(receipt) => [receipt.resource_counts], Object.fromEntries(FHIR_RESOURCE_COUNTS.map((name) => [name, isFhirCount]))],
+    [(receipt) => receipt.allergy_conflicts, { allergy_entry: isCount, medication_entry: isCount }],
+    [(receipt) => receipt.findings, { count: integerFrom(1, Number.MAX_SAFE_INTEGER) }],
+  ]],
+  ['sbom_cra_rubric', [
+    [(receipt) => [receipt], { component_count: integerFrom(0, 4_096), relationship_count: isCount, age_days: orNull(isCount) }],
+    [(receipt) => [receipt.policy], { max_age_days: integerFrom(1, 3_650) }],
+    [(receipt) => receipt.checks, { affected: isCount, total: isCount, coverage_bps: isShare }],
+    [(receipt) => receipt.findings, { count: integerFrom(1, Number.MAX_SAFE_INTEGER) }],
+  ]],
+  ['proof_axiom_audit', [
+    [(receipt) => [receipt], {
+      line_count: isCount, code_token_count: isCount, comment_count: isCount, string_count: isCount,
+      declaration_count: orNull(integerFrom(1, 1_024)), finding_count: isCount,
+    }],
+    [(receipt) => receipt.findings, {
+      line: orNull(integerFrom(1, Number.MAX_SAFE_INTEGER)), column: orNull(integerFrom(1, Number.MAX_SAFE_INTEGER)),
+    }],
+  ]],
+  ['control_evidence_resolve', [
+    [(receipt) => [receipt], {
+      catalog_framework_count: integerFrom(CONTROL_CATALOG.frameworks, CONTROL_CATALOG.frameworks),
+      catalog_control_count: integerFrom(CONTROL_CATALOG.controls, CONTROL_CATALOG.controls), max_evidence_age_days: integerFrom(1, 1_825),
+      evidence_count: integerFrom(0, 256), fresh_evidence_count: integerFrom(0, 256), expired_evidence_count: integerFrom(0, 256),
+      kind_mismatch_count: isCount, unlinked_evidence_count: isCount, requested_controls: integerFrom(1, Number.MAX_SAFE_INTEGER),
+      requested_satisfied_controls: isCount, requested_coverage_bps: isShare, direct_controls_satisfied: isCount,
+      reuse_controls_reached: isCount, reuse_frameworks_reached: integerFrom(0, CONTROL_CATALOG.frameworks),
+      reuse_multiplier_x100: orNull(integerFrom(100, Number.MAX_SAFE_INTEGER)),
+    }],
+    [(receipt) => receipt.frameworks, {
+      total_controls: integerFrom(1, Number.MAX_SAFE_INTEGER), satisfied_controls: isCount, partial_controls: isCount,
+      expired_only_controls: isCount, unsatisfied_controls: isCount, coverage_bps: isShare, gap_count: isCount,
+    }],
+    [(receipt) => [...receipt.forms_closing_gaps, ...receipt.frameworks.flatMap((framework) => framework.forms_closing_gaps)], {
+      open_items_addressed: integerFrom(1, Number.MAX_SAFE_INTEGER), controls_addressed: integerFrom(1, Number.MAX_SAFE_INTEGER),
+    }],
+  ]],
+  ['procurement_screen_stateless', [
+    [(receipt) => [receipt], {
+      record_count: integerFrom(10, 512), vendor_count: integerFrom(1, 64), duplicate_invoice_count: isCount, composite_risk_score: isShare,
+    }],
+    [(receipt) => receipt.vendors, { award_rows: integerFrom(1, Number.MAX_SAFE_INTEGER), share_bp: isShare }],
+    [(receipt) => [receipt.benford], { sample_size: integerFrom(10, 512), minimum_sample: integerFrom(110, 110), mad_pu: isCount }],
+    [(receipt) => itemsOf(receipt.benford.digit_counts), { value: isCount }],
+    [(receipt) => itemsOf(receipt.benford.observed_pu), { value: isShare }],
+    [(receipt) => [receipt.concentration], { hhi: isShare, max_share_bp: isShare, equal_share_bp: isShare, uniformity_deviation_bp: isShare }],
+    [(receipt) => [receipt.awards], {
+      competition_count: integerFrom(1, Number.MAX_SAFE_INTEGER), collapsed_rows: isCount,
+      consecutive_award_run: integerFrom(1, Number.MAX_SAFE_INTEGER), consecutive_award_links: isCount, recompete_count: isCount,
+      recompete_rate_pu: isShare,
+    }],
+    [(receipt) => (receipt.split_threshold === null ? [] : [receipt.split_threshold]), { window_count: isCount, window_share_bps: isShare }],
+    [(receipt) => [receipt.connected], { suppliers_with_known_group: isCount, connected_supplier_pairs: isCount }],
+  ]],
+  ['optimality_drift_monitor', [
+    [(receipt) => (receipt.cusum === null ? [] : [receipt.cusum]), {
+      scale_denom: isScaleDenom, observation_count: integerFrom(1, 256), trip_seq: orNull(isCount), steps_at_or_over_positive: isCount,
+      steps_at_or_over_negative: isCount, steps_at_or_over_intrusion: isCount,
+    }],
+    [(receipt) => (receipt.lp === null ? [] : [receipt.lp]), {
+      scale_denom: isScaleDenom, variable_count: integerFrom(1, 32), constraint_count: integerFrom(1, 32), primal_negative_count: isCount,
+      primal_violation_count: isCount, dual_negative_count: isCount, dual_violation_count: isCount,
+      complementary_slackness_violations: isCount,
+    }],
+  ]],
+  ['shadow_reconcile_diff', [
+    [(receipt) => [receipt], {
+      declared_system_count: isSystemCount, active_system_count: isSystemCount, observed_event_count: integerFrom(1, 512),
+      shadow_share_bps: isShare, drift_share_bps: isShare, governed_share_bps: isShare, diff_entry_count: isCount,
+    }],
+    [(receipt) => receipt.diff_entries, { event_count: integerFrom(1, Number.MAX_SAFE_INTEGER), distinct_actor_count: isCount }],
+  ]],
+  ['board_assurance_pack', [
+    [(receipt) => [receipt], { clause_count: integerFrom(1, 64), negative_space_count: isClauseCount }],
+    [(receipt) => [receipt.coverage], { assessed_hosts: isCount, total_fleet_hosts: isCount, going_dark_hosts: isCount, fleet_coverage_bps: isShare }],
+    [(receipt) => [receipt.clause_status_counts], Object.fromEntries(CLAUSE_STATUSES.map((status) => [status, isClauseCount]))],
+    [(receipt) => [receipt.clause_summary], Object.fromEntries(VALIDATED_CLAUSE_STATES.map((state) => [state, isClauseCount]))],
+    [(receipt) => receipt.clauses, { observed_units: isCount, total_units: isCount, unit_coverage_bps: orNull(isShare) }],
   ]],
 ]);
 const integersHold = (receipt) => (RECEIPT_INTEGERS.get(receipt.kind) ?? []).every(([entriesOf, members]) =>
@@ -1836,6 +2204,452 @@ const CONSISTENCY_RULES = new Map([
       (receipt) => [receipt.max_false_negatives, receipt.max_allowed_flips].every(isCount) &&
       receipt.verdict === (receipt.false_negatives > receipt.max_false_negatives ? 'regression_detected'
       : receipt.total_flips > receipt.max_allowed_flips ? 'flip_budget_exceeded' : 'safe_to_promote')],
+  ]],
+  // The parser and assurance receipts. Each verdict is the first one whose codes the receipt names, and each count is that of its list.
+  ['wasm_bounds_gate', [
+    ['finding_codes and advisories in their published order, and the verdict that the first group of findings gives',
+      (r) => inOrder(r.finding_codes, WASM_FINDINGS) && inOrder(r.advisories, WASM_ADVISORIES) &&
+      r.verdict === (namesAny(r.finding_codes, WASM_MALFORMED) ? 'refuse_malformed' : namesAny(r.finding_codes, WASM_BOUNDS)
+        ? 'refuse_bounds_violation' : namesAny(r.finding_codes, WASM_POLICY) ? 'refuse_policy_violation' : 'admit')],
+    // A module that could not be read to its end has a finding that says why, and memory without a maximum is the only kind that grows unbounded.
+    ['fully_decoded and memory_growth_unbounded that agree with its findings and its declared memory pages',
+      (r) => isFlag(r.fully_decoded) && (r.fully_decoded || r.finding_codes.length > 0) && isFlag(r.memory_growth_unbounded) &&
+      (!r.memory_growth_unbounded || (r.declared_memory_pages_min !== null && r.declared_memory_pages_max === null)) &&
+      (r.declared_memory_pages_max === null || r.declared_memory_pages_min !== null) &&
+      (!r.fully_decoded || r.declared_memory_pages_max === null || r.declared_memory_pages_min <= r.declared_memory_pages_max)],
+    // A feature is refused only by a policy that does not allow it.
+    ['a refused float, indirect call, or import only under a policy that does not allow it',
+      ({ policy, finding_codes: codes }) => ['allow_floats', 'allow_indirect_calls', 'allow_imports'].every((name) => isFlag(policy[name])) &&
+      [['floats_disallowed', 'allow_floats'], ['indirect_call_disallowed', 'allow_indirect_calls'], ['imports_disallowed', 'allow_imports']]
+        .every(([code, allowed]) => !codes.includes(code) || policy[allowed] === false)],
+    ['module_sha256 as a SHA-256 digest and a honesty_boundary',
+      (r) => isLowerHex(r.module_sha256, 64) && isText(r.honesty_boundary)],
+  ]],
+  // An unknown word has no reading, so no derivation covers the whole command.
+  ['command_grammar_guard', [
+    ['unknown_tokens as unknown_token_count rising positions within the command, and no reading of a command with an unknown word',
+      (r) => isListOf(r.unknown_tokens, r.unknown_token_count) && ascending(r.unknown_tokens) &&
+      r.unknown_tokens.every((index) => index < r.token_count) && (r.unknown_token_count === 0 || r.root_derivation_count === 0)],
+    ['derivations_capped exactly at two readings, and subspan_root_found as true or false',
+      (r) => r.derivations_capped === (r.root_derivation_count === 2) && isFlag(r.subspan_root_found)],
+    ['the verdict that its unknown words and its readings give',
+      (r) => r.verdict === (r.unknown_token_count > 0 ? 'unknown_token' : r.root_derivation_count === 1 ? 'admit'
+      : r.root_derivation_count > 1 ? 'ambiguous_attachment' : r.subspan_root_found ? 'unconsumed_residual' : 'type_mismatch')],
+    ['lexicon_sha256 as a SHA-256 digest, a root_type, and a honesty_boundary',
+      (r) => isLowerHex(r.lexicon_sha256, 64) && isText(r.root_type) && isText(r.honesty_boundary)],
+  ]],
+  // The bytes after the header are the tensors, the holes between them and what trails them, and nothing else.
+  ['model_header_audit', [
+    ['finding_codes in their published order, and the verdict that the first group of findings gives',
+      (r) => inOrder(r.finding_codes, HEADER_FINDINGS) &&
+      r.verdict === (HEADER_VERDICTS.find(([, codes]) => namesAny(r.finding_codes, codes))?.[0] ?? 'admit')],
+    ['a layout that accounts for every byte after the header once it was read to its end, and none before', (r) => {
+      const layout = [r.accounted_tensor_bytes, r.gap_bytes, r.trailing_bytes, r.overlap_count, r.out_of_bounds_count];
+      if (r.header_fully_read === false) {
+        return layout.every((value) => value === null) && r.finding_codes.length > 0 &&
+          !namesAny(r.finding_codes, ['tensor_offset_overlap', 'tensor_out_of_bounds', 'unaccounted_gap_bytes', 'trailing_payload_bytes']);
+      }
+      return r.header_fully_read === true && layout.every((value) => value !== null) && r.data_offset_base !== null &&
+        r.accounted_tensor_bytes + r.gap_bytes + r.trailing_bytes === Math.max(0, r.declared_file_bytes - r.data_offset_base) &&
+        (r.overlap_count > 0) === r.finding_codes.includes('tensor_offset_overlap') &&
+        (r.out_of_bounds_count > 0) === r.finding_codes.includes('tensor_out_of_bounds');
+    }],
+    ['trailing_payload_bytes only under a policy that does not allow trailing bytes, and only when there are some',
+      (r) => isFlag(r.policy.allow_trailing_bytes) &&
+      (!r.finding_codes.includes('trailing_payload_bytes') || (!r.policy.allow_trailing_bytes && r.trailing_bytes > 0))],
+    ['header_sha256 as a SHA-256 digest and a honesty_boundary',
+      (r) => isLowerHex(r.header_sha256, 64) && isText(r.honesty_boundary)],
+  ]],
+  // Only an admitted frame is translated. A replay window is kept only for a frame that could be read, and only when it was new.
+  ['wire_protocol_guard', [
+    ['a published failure_code, or none, and the verdict that it gives',
+      (r) => (r.failure_code === null || WIRE_FAILURES.includes(r.failure_code)) &&
+      r.verdict === (r.failure_code === null ? 'admit' : r.failure_code === 'replay_detected' ? 'refuse_replay' : 'refuse_frame')],
+    ['a translated record, and translated values, only for an admitted frame',
+      (r) => (r.verdict === 'admit' ? isLowerHex(r.translated_record_sha256, 64) : r.translated_record_sha256 === null) &&
+      (r.verdict === 'admit' || r.translated_bindings.length === 0)],
+    ['a replay window after the frame exactly when one was checked and the frame was new',
+      (r) => (r.replay_checked === true
+      ? r.replay_admitted === (r.replay_window_after !== null) && r.replay_admitted === (r.failure_code !== 'replay_detected') &&
+        (r.failure_code === null || r.failure_code === 'replay_detected')
+      : r.replay_checked === false && r.replay_admitted === null && r.replay_window_after === null && r.failure_code !== 'replay_detected')],
+    ['seen_bitmap_hex as 16 lowercase hex digits',
+      (r) => r.replay_window_after === null || isLowerHex(r.replay_window_after.seen_bitmap_hex, 16)],
+    ['translated bindings of a published codec, each with its value digest and a scalar that fits its width',
+      (r) => r.translated_bindings.every((binding) => WIRE_CODECS.includes(binding.codec) && isLowerHex(binding.value_sha256, 64) &&
+      isText(binding.target) && isText(binding.unit) && (['opcua_byte', 'opcua_uint16'].includes(binding.codec)
+        ? binding.value_bytes === (binding.codec === 'opcua_byte' ? 1 : 2) && binding.scalar_value < 2 ** (8 * binding.value_bytes)
+        : binding.scalar_value === null))],
+    ['message_metadata only for an HL7 v2 frame, frame_sha256 as a SHA-256 digest, and a honesty_boundary',
+      (r) => (r.message_metadata === null || r.profile === 'hl7v2_mllp') && isLowerHex(r.frame_sha256, 64) && isText(r.honesty_boundary)],
+  ]],
+  // A file read to its end is committed to with every identifying value set to zero. Nobody knows what follows a place where reading stopped.
+  ['dicom_phi_gate', [
+    ['finding_codes in their published order, and the verdict that they and allow_phi give',
+      (r) => inOrder(r.finding_codes, DICOM_FINDINGS) && isFlag(r.policy.allow_phi) && isFlag(r.policy.compute_scrub_commitment) &&
+      r.verdict === (namesAny(r.finding_codes, DICOM_MALFORMED) ? 'refuse_malformed'
+        : namesAny(r.finding_codes, DICOM_PHI) && !r.policy.allow_phi ? 'refuse_phi_present'
+          : namesAny(r.finding_codes, DICOM_POLICY) ? 'refuse_policy_violation' : 'admit')],
+    ['fully_read as true or false, and the classification that its findings give',
+      (r) => isFlag(r.fully_read) && (r.fully_read || r.finding_codes.length > 0) &&
+      r.classification === (namesAny(r.finding_codes, DICOM_PHI) || !r.fully_read ? 'restricted' : 'no_identifying_tags')],
+    ['detected_phi_tags as the reported identifying tags, each with its tag, VR, and value digest, and findings that name them',
+      (r) => isListOf(r.detected_phi_tags, Math.min(r.phi_tag_count, MAX_REPORTED_PHI_TAGS)) &&
+      (r.private_tag_count === 0 || r.finding_codes.includes('private_tag_present')) &&
+      (r.phi_tag_count === 0 || namesAny(r.finding_codes, ['phi_tag_present', 'opaque_value_present'])) &&
+      r.detected_phi_tags.every((tag) => DICOM_TAG_RE.test(tag.tag) && isText(tag.vr) && isLowerHex(tag.value_sha256, 64))],
+    ['a scrub commitment exactly when the file was read to its end and one was asked for, with every reported value set to zero', (r) => {
+      if (!(r.fully_read && r.policy.compute_scrub_commitment)) return r.bytes_zeroized === null && r.scrubbed_sha256 === null;
+      return isLowerHex(r.scrubbed_sha256, 64) && r.bytes_zeroized <= r.input_bytes &&
+        (r.bytes_zeroized > 0 || r.scrubbed_sha256 === r.input_sha256) && (r.bytes_zeroized === 0 || namesAny(r.finding_codes, DICOM_PHI)) &&
+        (r.phi_tag_count > MAX_REPORTED_PHI_TAGS || r.bytes_zeroized >= totalOf(r.detected_phi_tags, 'value_bytes'));
+    }],
+    ['input_sha256 as a SHA-256 digest and a honesty_boundary',
+      (r) => isLowerHex(r.input_sha256, 64) && isText(r.honesty_boundary)],
+  ]],
+  // A quote that came without a signature has none checked, and its boundary has to say that anybody could have written it.
+  ['tpm_quote_verify', [
+    ['finding_codes in their published order, and the verdict that the first group of findings gives',
+      (r) => inOrder(r.finding_codes, QUOTE_FINDINGS) && r.verdict === (namesAny(r.finding_codes, QUOTE_MALFORMED) ? 'refuse_malformed_quote'
+      : r.finding_codes.includes('qualifying_data_mismatch') ? 'refuse_nonce_mismatch'
+        : namesAny(r.finding_codes, QUOTE_PCR) ? 'refuse_pcr_mismatch'
+          : r.finding_codes.includes('signature_invalid') ? 'refuse_signature_invalid' : 'verified')],
+    ['magic, type, nonce, digest, and signature checks as true or false, and a matched nonce only without a nonce finding',
+      (r) => [r.magic_valid, r.attest_type_valid, r.qualifying_data_matched, r.pcr_digest_matched, r.signature_checked].every(isFlag) &&
+      !(r.qualifying_data_matched && r.finding_codes.includes('qualifying_data_mismatch'))],
+    ['a signature checked exactly when an algorithm is named, and a honesty_boundary that says so when none was',
+      (r) => r.signature_checked === (r.signature_algorithm !== null) &&
+      (r.signature_checked ? isFlag(r.signature_verified) : r.signature_verified === null) &&
+      (r.signature_verified === false) === r.finding_codes.includes('signature_invalid') &&
+      isText(r.honesty_boundary) && r.honesty_boundary.includes(UNSIGNED_QUOTE_WORDS) === !r.signature_checked],
+    ['selected_pcr_indices in rising order, and a composite digest match and selection match that agree with its findings',
+      (r) => ascending(r.selected_pcr_indices) && isDigestOrNull(r.expected_pcr_composite_sha256) &&
+      (r.attested_pcr_digest_sha256 === null || EVEN_HEX_RE.test(r.attested_pcr_digest_sha256)) &&
+      r.pcr_digest_matched === (r.expected_pcr_composite_sha256 !== null && r.expected_pcr_composite_sha256 === r.attested_pcr_digest_sha256) &&
+      r.finding_codes.includes('pcr_digest_mismatch') === (r.expected_pcr_composite_sha256 !== null && !r.pcr_digest_matched) &&
+      (!r.finding_codes.includes('missing_pcr_value') || r.expected_pcr_composite_sha256 === null) &&
+      (r.pcr_selection_matched === null || isFlag(r.pcr_selection_matched)) &&
+      (r.pcr_selection_matched === false) === r.finding_codes.includes('pcr_selection_mismatch')],
+    ['attest_sha256 as a SHA-256 digest',
+      (r) => isLowerHex(r.attest_sha256, 64)],
+  ]],
+  // Hazards block, anything else asks for review. Each conflict between an allergy and a medicine is written out as one DetectedIssue.
+  ['fhir_bundle_gate', [
+    ['finding_codes in their published order, and the verdict that hazards and advisories give',
+      (r) => inOrder(r.finding_codes, FHIR_FINDINGS) && r.verdict === (namesAny(r.finding_codes, FHIR_HAZARDS) ? 'block_clinical_hazard'
+      : r.finding_codes.length > 0 ? 'review_required' : 'admit')],
+    ['one finding row per code, each with its published severity and at most its count of paths',
+      (r) => isListOf(r.findings, r.finding_codes.length) && r.findings.every((row, index) => row.code === r.finding_codes[index] &&
+      row.severity === (FHIR_HAZARDS.includes(row.code) ? 'hazard' : 'advisory') && Array.isArray(row.paths) &&
+      row.paths.length <= Math.min(row.count, MAX_FINDING_PATHS) && row.paths.every(isText))],
+    ['resource_counts of every published resource group that add up to entry_count',
+      (r) => Object.keys(r.resource_counts).length === FHIR_RESOURCE_COUNTS.length &&
+      totalOf(FHIR_RESOURCE_COUNTS.map((name) => ({ count: r.resource_counts[name] })), 'count') === r.entry_count],
+    ['patient_subject_hashes as patient_count rising digests, and mixed_patient_bundle exactly when there is more than one',
+      (r) => isListOf(r.patient_subject_hashes, r.patient_count) && ascending(r.patient_subject_hashes) &&
+      r.patient_subject_hashes.every((hash) => isLowerHex(hash, 64)) && r.mixed_patient_bundle === (r.patient_count > 1) &&
+      r.finding_codes.includes('mixed_patient_bundle') === r.mixed_patient_bundle],
+    ['a dangling_reference_count that is the count of its finding, and within references_checked',
+      (r) => r.dangling_reference_count === (r.findings.find((row) => row.code === 'dangling_reference')?.count ?? 0) &&
+      r.dangling_reference_count <= r.references_checked],
+    ['one DetectedIssue per allergy conflict with the severity of its match, and conflict findings that agree with them',
+      (r) => isListOf(r.detected_issues, r.allergy_conflicts.length) && r.allergy_conflicts.every((conflict, index) => {
+      const severity = conflict.match === 'cross_caution' && conflict.criticality !== 'high' ? 'moderate' : 'high';
+      const issue = r.detected_issues[index];
+      return ['direct', 'class', 'cross_caution'].includes(conflict.match) && conflict.severity === severity &&
+        issue.resourceType === 'DetectedIssue' && issue.severity === severity && isText(conflict.medication) &&
+        conflict.allergy_entry < r.entry_count && conflict.medication_entry < r.entry_count &&
+        implicatesByPosition(issue.implicated, conflict);
+    }) && r.finding_codes.includes('allergy_medication_conflict') === r.allergy_conflicts.some((conflict) => conflict.severity === 'high') &&
+      r.finding_codes.includes('allergy_class_caution') === r.allergy_conflicts.some((conflict) => conflict.severity === 'moderate')],
+    // Identifiers are named by their path, never by their value.
+    ['identifying fields that are the count and the paths of its phi_present finding', (r) => {
+      const phi = r.findings.find((row) => row.code === 'phi_present');
+      return r.phi_fields_detected + r.phi_reference_fields_detected === (phi?.count ?? 0) && sameValues(r.phi_field_paths, phi?.paths ?? []);
+    }],
+    ['screened allergies and medicines within entry_count, bundle_sha256 as a SHA-256 digest, and a honesty_boundary',
+      (r) => r.allergies_screened <= r.entry_count && r.medications_screened <= r.entry_count && isLowerHex(r.bundle_sha256, 64) &&
+      isText(r.honesty_boundary)],
+  ]],
+  // Every check of the baseline follows from the counts that its findings give, and the worst of them decides whether it passes.
+  ['sbom_cra_rubric', [
+    ['the five baseline checks, worst_severity, cra_baseline_pass, and verdict that its findings and policy give', (r) => {
+      const { checks, finding_codes: codes, policy } = r;
+      if (!inOrder(codes, SBOM_FINDINGS) || !isListOf(r.findings, codes.length) || !r.findings.every((row, index) => row.code === codes[index])) {
+        return false;
+      }
+      if (r.fully_parsed === false) {
+        return isListOf(checks, 0) && r.component_count === 0 && r.relationship_count === 0 && r.age_days === null &&
+          r.worst_severity === 'error' && r.cra_baseline_pass === false && r.verdict === 'refuse_malformed' &&
+          codes.length === 1 && SBOM_MALFORMED.includes(codes[0]);
+      }
+      if (r.fully_parsed !== true || namesAny(codes, SBOM_MALFORMED) || !isListOf(checks, CRA_CHECKS.length)) return false;
+      const counted = (code) => r.findings.find((row) => row.code === code)?.count ?? 0;
+      const freshness = namesAny(codes, ['creation_time_missing', 'creation_time_invalid', 'creation_time_in_future']) ? 'error'
+        : codes.includes('sbom_stale') ? 'warning' : codes.includes('sbom_ageing') ? 'info' : 'ok';
+      const statement = !codes.includes('vulnerability_statement_missing');
+      const total = r.component_count;
+      const share = (missing, limit) => (total === 0 ? 'error' : missing === 0 ? 'ok' : missing * 100 > total * limit ? 'warning' : 'info');
+      const expected = CRA_CHECKS.map(([id, citation, code, limit], index) => {
+        if (code !== undefined) return [id, citation, share(counted(code), limit), counted(code), total];
+        if (index === 0) return [id, citation, freshness, freshness === 'ok' || freshness === 'info' ? 0 : 1, 1];
+        return [id, citation, statement ? 'ok' : policy.require_vulnerabilities_statement === true ? 'error' : 'info', statement ? 0 : 1, 1];
+      });
+      const worst = CHECK_SEVERITIES[Math.max(...expected.map(([, , severity]) => CHECK_SEVERITIES.indexOf(severity)))];
+      const age = r.age_days;
+      return expected.every(([id, citation, severity, affected, whole], index) => {
+        const check = checks[index];
+        return check.check_id === id && check.citation === citation && check.severity === severity && check.affected === affected &&
+          check.total === whole && check.coverage_bps === shareOf(BigInt(whole - affected), BigInt(whole));
+      }) && (age === null) === (freshness === 'error') &&
+        (age === null || ((age > policy.max_age_days) === codes.includes('sbom_stale') &&
+          (age * 3 > policy.max_age_days && age <= policy.max_age_days) === codes.includes('sbom_ageing'))) &&
+        (total === 0) === codes.includes('no_components') && r.worst_severity === worst &&
+        r.cra_baseline_pass === (CHECK_SEVERITIES.indexOf(worst) <= CHECK_SEVERITIES.indexOf('info')) &&
+        r.verdict === (r.cra_baseline_pass ? 'pass_cra_baseline' : 'gaps_detected') && isLowerHex(r.sbom_sha256, 64);
+    }],
+  ]],
+  // The list of findings is cut at its limit and the count never is. An axiom outside the allowed list is named.
+  ['proof_axiom_audit', [
+    ['finding_codes in their published order, and the verdict that the profile, require_kernel_footprint, and the first group of findings give',
+      (r) => inOrder(r.finding_codes, PROOF_FINDINGS) && isFlag(r.require_kernel_footprint) &&
+      r.verdict === (r.profile !== 'axiom_footprint_json' && r.require_kernel_footprint ? 'refuse_insufficient_evidence'
+        : namesAny(r.finding_codes, PROOF_MALFORMED) ? 'refuse_malformed' : r.finding_codes.length > 0 ? 'trust_hole_detected' : 'verified_clean')],
+    ['the audit depth of its profile: the kernel footprint with its declarations, or a lexical scan of a script that names no axiom, counts no declaration, and states what it leaves to the kernel',
+      (r) => (r.profile === 'axiom_footprint_json'
+        ? r.audit_depth === 'kernel_axiom_footprint' && r.semantic_scope_refusal === null && Number.isSafeInteger(r.declaration_count) &&
+          [r.line_count, r.code_token_count, r.comment_count, r.string_count].every((count) => count === 0)
+        : PROOF_SCRIPT_PROFILES.includes(r.profile) && r.audit_depth === 'lexical_hygiene_only' &&
+          r.semantic_scope_refusal === PROOF_SEMANTIC_SCOPE_REFUSAL && r.declaration_count === null && isListOf(r.non_standard_axioms, 0) &&
+          !r.finding_codes.includes('sorry_axiom_used'))],
+    ['findings cut at their limit and finding_count never, with each finding of a listed code',
+      (r) => isListOf(r.findings, Math.min(r.finding_count, MAX_PROOF_FINDINGS)) && r.findings_truncated === (r.finding_count > r.findings.length) &&
+      r.finding_codes.length <= r.finding_count && r.findings.every((finding) => r.finding_codes.includes(finding.code)) &&
+      (r.findings_truncated || sameSet(r.finding_codes, r.findings.map((finding) => finding.code)))],
+    ['fully_scanned as true or false, and false only beside a finding of a malformed script',
+      (r) => isFlag(r.fully_scanned) && (r.fully_scanned || namesAny(r.finding_codes, PROOF_MALFORMED))],
+    ['allowed and non-standard axioms in text order, with non_standard_axiom exactly when there is one, and no member that names declared axioms',
+      (r) => [r.allowed_axioms, r.non_standard_axioms].every((list) => Array.isArray(list) && inTextOrder(list)) &&
+      (r.non_standard_axioms.length > 0) === r.finding_codes.includes('non_standard_axiom') && !Object.hasOwn(r, 'declared_axioms') &&
+      r.non_standard_axioms.length <= 64 && hasNoRepeats(r.allowed_axioms)],
+    ['source_sha256 as a SHA-256 digest and a honesty_boundary',
+      (r) => isLowerHex(r.source_sha256, 64) && isText(r.honesty_boundary)],
+  ]],
+  // Readiness against a fixed catalogue: the controls of a framework are counted once each, and evidence reused through a link
+  // can only add to what direct evidence reaches.
+  ['control_evidence_resolve', [
+    ['framework counts, coverage, findings, verdict, and reuse figures that agree with each other and with the pinned catalog', (r) => {
+      const { frameworks, finding_codes: codes } = r;
+      const sum = (field) => totalOf(frameworks, field);
+      const counts = [['partial', 'partial_controls'], ['expired_only', 'expired_only_controls'], ['unsatisfied', 'unsatisfied_controls']];
+      return r.catalog_sha256 === CONTROL_CATALOG.sha256 && r.remit === 'readiness_only' && isFlag(r.include_cross_framework_reuse) &&
+        frameworks.length >= 1 && frameworks.every((framework) => {
+          const { total_controls: total, satisfied_controls: satisfied, gap_count: gaps } = framework;
+          return satisfied + framework.partial_controls + framework.expired_only_controls + framework.unsatisfied_controls === total &&
+            framework.coverage_bps === floorDiv(BigInt(satisfied) * 10_000n, total) && gaps === total - satisfied &&
+            isListOf(framework.gaps, Math.min(gaps, 25)) && framework.gaps_truncated === (gaps > 25) &&
+            framework.forms_closing_gaps.length <= 5 &&
+            framework.gaps.every((gap) => CONTROL_STATUSES.slice(1).includes(gap.status) && Array.isArray(gap.missing_kinds)) &&
+            (framework.gaps_truncated || counts.every(([status, field]) => countOf(framework.gaps, 'status', status) === framework[field]));
+        }) &&
+        r.requested_controls === sum('total_controls') && r.requested_satisfied_controls === sum('satisfied_controls') &&
+        r.requested_coverage_bps === floorDiv(BigInt(r.requested_satisfied_controls) * 10_000n, r.requested_controls) &&
+        r.forms_closing_gaps.length <= 10 && inOrder(codes, CONTROL_FINDINGS) && [
+          ['unsatisfied_controls', sum('unsatisfied_controls') > 0], ['partial_controls', sum('partial_controls') > 0],
+          ['expired_only_controls', sum('expired_only_controls') > 0], ['expired_evidence', r.expired_evidence_count > 0],
+          ['evidence_kind_mismatch', r.kind_mismatch_count > 0], ['unlinked_evidence', r.unlinked_evidence_count > 0],
+        ].every(([code, raised]) => codes.includes(code) === raised) &&
+        r.fresh_evidence_count + r.expired_evidence_count === r.evidence_count &&
+        isListOf(r.expired_evidence_ids, Math.min(r.expired_evidence_count, 64)) && ascending(r.expired_evidence_ids) &&
+        r.verdict === (r.requested_satisfied_controls === r.requested_controls ? 'full_readiness'
+          : r.requested_satisfied_controls === 0 ? 'no_fresh_coverage' : 'partial_readiness') &&
+        r.reuse_multiplier_x100 === (r.direct_controls_satisfied === 0 ? null
+          : floorDiv(BigInt(r.reuse_controls_reached) * 100n, r.direct_controls_satisfied)) &&
+        (r.include_cross_framework_reuse ? r.reuse_controls_reached >= r.direct_controls_satisfied
+          : r.reuse_controls_reached === r.direct_controls_satisfied) &&
+        (r.reuse_controls_reached > 0) === (r.reuse_frameworks_reached > 0) && r.reuse_frameworks_reached <= r.reuse_controls_reached;
+    }],
+  ]],
+  // Every figure of an award screen follows from the vendor totals, the counts of leading digits and the award sequence that it states.
+  ['procurement_screen_stateless', [
+    ['vendor shares, concentration, leading-digit, award, threshold, and connected-supplier figures, signals, and verdict that its counts give', (r) => {
+      const { benford, concentration, awards, split_threshold: split, connected, vendors } = r;
+      const total = bigOf(r.total_minor_units);
+      const spend = vendors.map((vendor) => bigOf(vendor.amount_minor_units));
+      const shares = vendors.map((vendor) => vendor.share_bp);
+      const n = r.record_count;
+      if (!isListOf(vendors, r.vendor_count) || totalOf(vendors, 'award_rows') !== n || spend.reduce((sum, amount) => sum + amount, 0n) !== total ||
+        total < BigInt(n) || !hasNoRepeats(idsOf(vendors, 'vendor_sha256')) || !vendors.every((vendor) => isLowerHex(vendor.vendor_sha256, 64)) ||
+        !vendors.every((vendor, index) => index === 0 || vendors[index - 1].share_bp > vendor.share_bp ||
+          (vendors[index - 1].share_bp === vendor.share_bp && vendors[index - 1].vendor_sha256 < vendor.vendor_sha256))) return false;
+      if (!sharesHold(spend, shares)) return false;
+      const hhi = Number((spend.reduce((sum, amount) => sum + amount * amount, 0n) * 10_000n) / (total * total));
+      const band = hhi < 1_500 ? 'competitive' : hhi < 2_500 ? 'moderately_concentrated' : 'highly_concentrated';
+      const equal = shareOf(1n, BigInt(vendors.length));
+      const most = Math.max(...shares);
+      const observed = benford.digit_counts.map((count) => shareOf(BigInt(count), BigInt(n)));
+      const mad = Math.floor(observed.reduce((sum, share, index) => sum + Math.abs(share - BENFORD_EXPECTED_PU[index]), 0) / 9);
+      const conformity = n < 110 ? 'insufficient_sample' : mad < 60 ? 'close' : mad < 120 ? 'acceptable' : mad < 200 ? 'marginal' : 'nonconforming';
+      const rate = shareOf(BigInt(awards.recompete_count), BigInt(awards.competition_count));
+      const windowed = split?.window_count ?? 0;
+      const clustering = split !== null && (windowed >= 3 || windowed * 100 >= n * 20);
+      const raised = new Set([
+        ...(conformity === 'nonconforming' ? ['benford_nonconforming'] : []), ...(conformity === 'marginal' ? ['benford_marginal'] : []),
+        ...(band === 'competitive' ? [] : [band]),
+        ...(awards.consecutive_award_links > 0 && awards.consecutive_award_run >= 3 ? ['consecutive_award_streak'] : []),
+        ...(rate < 3_000 ? ['low_recompete_rate'] : []), ...(clustering ? ['split_threshold_clustering'] : []),
+        ...(connected.connected_supplier_pairs > 0 ? ['connected_suppliers'] : []), ...(r.duplicate_invoice_count > 0 ? ['duplicate_invoice_id'] : []),
+      ]);
+      const composite = Math.min(10_000, Math.floor((hhi * 4 + Math.min(awards.consecutive_award_links * 1_000, 4_000) + (rate < 3_000 ? 3_000 : 0)) / 7));
+      const strong = r.signals.filter((code) => STRONG_SIGNALS.includes(code)).length;
+      return concentration.hhi === hhi && concentration.band === band && concentration.max_share_bp === most &&
+        concentration.equal_share_bp === equal && concentration.uniformity_deviation_bp === Math.max(0, most - equal) &&
+        benford.sample_size === n && benford.minimum_sample === 110 && benford.eligible === (n >= 110) && isListOf(benford.digit_counts, 9) &&
+        totalOf(benford.digit_counts.map((count) => ({ count })), 'count') === n && sameValues(benford.observed_pu, observed) &&
+        sameValues(benford.expected_pu, BENFORD_EXPECTED_PU) && benford.mad_pu === mad && benford.conformity === conformity &&
+        awards.competition_count + awards.collapsed_rows === n && awards.consecutive_award_links < awards.competition_count &&
+        awards.consecutive_award_run <= awards.competition_count && (awards.consecutive_award_links > 0 || awards.consecutive_award_run === 1) &&
+        awards.consecutive_award_run <= awards.consecutive_award_links + 1 && awards.recompete_count <= awards.competition_count &&
+        awards.recompete_rate_pu === rate &&
+        (split === null || (split.window_count <= n && split.window_share_bps === shareOf(BigInt(split.window_count), BigInt(n)) &&
+          split.clustering === clustering && bigOf(split.window_floor_minor_units) ===
+            (bigOf(split.threshold_minor_units) * 85n + 99n) / 100n && bigOf(split.threshold_minor_units) >= 1n)) &&
+        connected.suppliers_with_known_group <= vendors.length && (connected.connected_supplier_pairs === 0 || connected.suppliers_with_known_group >= 2) &&
+        r.duplicate_invoice_count < n && r.composite_risk_score === composite &&
+        sameValues(r.signals, PROCUREMENT_SIGNALS.filter((code) => raised.has(code))) &&
+        r.verdict === (composite >= 4_000 || strong >= 2 ? 'high_signal_review' : composite >= 2_000 || strong === 1 ? 'elevated_review' : 'low_signal');
+    }],
+  ]],
+  // The drift monitor and the certificate check each give their findings, and only an infeasible certificate outranks a trip.
+  ['optimality_drift_monitor', [
+    ['a drift monitor and a certificate exactly as its mode asks, each consistent with itself, and the findings and verdict that they give', (r) => {
+      const { cusum, lp } = r;
+      if (!OPTIMALITY_MODES.includes(r.mode) || (cusum !== null) !== (r.mode !== 'lp_optimality') || (lp !== null) !== (r.mode !== 'cusum_drift')) {
+        return false;
+      }
+      const raised = new Set();
+      if (cusum !== null) {
+        const steps = [cusum.steps_at_or_over_positive, cusum.steps_at_or_over_negative, cusum.steps_at_or_over_intrusion];
+        const tripped = cusum.trip_seq !== null;
+        const pairs = [['peak_positive', 'final_positive'], ['peak_negative', 'final_negative']];
+        if (cusum.tripped !== tripped || tripped !== steps.some((count) => count > 0) || !steps.every((count) => count <= cusum.observation_count) ||
+          !pairs.every(([peak, last]) => bigOf(cusum[peak]) >= bigOf(cusum[last])) ||
+          !(tripped ? cusum.trip_cause === cusum.trip_causes[0] && inOrder(cusum.trip_causes, TRIP_CAUSES) && cusum.trip_causes.length > 0 &&
+            bigOf(cusum.trip_positive) >= 0n && bigOf(cusum.trip_negative) >= 0n
+            : cusum.trip_cause === null && isListOf(cusum.trip_causes, 0) && cusum.trip_positive === null && cusum.trip_negative === null &&
+              cusum.trip_intrusion === null) ||
+          (cusum.intrusion_threshold === null && (cusum.steps_at_or_over_intrusion > 0 || cusum.peak_intrusion !== null))) return false;
+        if (cusum.steps_at_or_over_positive > 0) raised.add('cusum_positive_drift');
+        if (cusum.steps_at_or_over_negative > 0) raised.add('cusum_negative_drift');
+        if (cusum.steps_at_or_over_intrusion > 0) raised.add('subspace_intrusion');
+      }
+      if (lp !== null) {
+        const gap = signedOf(lp.dual_objective) - signedOf(lp.primal_objective);
+        const limit = bigOf(lp.max_duality_gap);
+        const violated = [['primal_violation_count', 'max_primal_violation'], ['dual_violation_count', 'max_dual_violation']];
+        if (signedOf(lp.duality_gap) !== gap || !violated.every(([count, most]) => (lp[count] > 0) === (bigOf(lp[most]) > 0n)) ||
+          lp.primal_negative_count > lp.variable_count || lp.dual_negative_count > lp.constraint_count ||
+          lp.primal_violation_count > lp.constraint_count || lp.dual_violation_count > lp.variable_count ||
+          lp.complementary_slackness_violations > lp.variable_count + lp.constraint_count) return false;
+        const infeasible = lp.primal_negative_count + lp.primal_violation_count + lp.dual_negative_count + lp.dual_violation_count > 0 || gap < 0n;
+        if (lp.certificate_status !== (infeasible ? 'infeasible' : gap > limit ? 'gap_exceeded' : 'optimal_within_gap')) return false;
+        if (lp.primal_negative_count > 0) raised.add('primal_negative');
+        if (lp.primal_violation_count > 0) raised.add('primal_infeasible');
+        if (lp.dual_negative_count > 0) raised.add('dual_negative');
+        if (lp.dual_violation_count > 0) raised.add('dual_infeasible');
+        if (gap < 0n) raised.add('negative_duality_gap');
+        if (gap > limit) raised.add('duality_gap_exceeded');
+        if (lp.complementary_slackness_violations > 0) raised.add('complementary_slackness_violated');
+      }
+      return sameValues(r.finding_codes, OPTIMALITY_FINDINGS.filter((code) => raised.has(code))) &&
+        r.verdict === (namesAny(r.finding_codes, INFEASIBLE_FINDINGS) ? 'infeasible_certificate'
+          : cusum?.tripped || lp?.certificate_status === 'gap_exceeded' ? 'drift_or_gap_detected' : 'within_bounds') && isText(r.honesty_boundary);
+    }],
+  ]],
+  // Every request observed is shadow, drift or governed, exactly once, and the differences behind each part are listed in a fixed order.
+  ['shadow_reconcile_diff', [
+    ['request counts and shares that split every observed request once, diff entries in their published order, and the findings, advisories, and verdict that they give', (r) => {
+      const [total, shadow, drift, governed, model, region] = [r.total_observed_requests, r.shadow_requests, r.drift_requests,
+        r.governed_requests, r.model_unreported_requests, r.region_unreported_requests].map(bigOf);
+      const entries = r.diff_entries;
+      const order = (entry) => SHADOW_FINDINGS.indexOf(entry.finding);
+      const listedRequests = (code) => entries.filter((entry) => entry.finding === code).reduce((sum, entry) => sum + bigOf(entry.request_count), 0n);
+      return total === shadow + drift + governed && total >= BigInt(r.observed_event_count) && model <= drift + governed && region <= drift + governed &&
+        r.shadow_share_bps === shareOf(shadow, total) && r.drift_share_bps === shareOf(drift, total) &&
+        r.governed_share_bps === shareOf(governed, total) && r.active_system_count <= r.declared_system_count &&
+        ascending(r.silent_declared_systems) && r.silent_declared_systems.length <= r.active_system_count &&
+        isListOf(entries, Math.min(r.diff_entry_count, MAX_DIFF_ENTRIES)) && r.diff_entries_truncated === (r.diff_entry_count > MAX_DIFF_ENTRIES) &&
+        entries.every((entry, index) => order(entry) >= 0 && (entry.finding === 'undeclared_shadow_provider'
+          ? entry.system_id === null && entry.subject === null : isText(entry.system_id) && isText(entry.subject)) &&
+          bigOf(entry.request_count) >= BigInt(entry.event_count) && entry.distinct_actor_count <= entry.event_count &&
+          compareTime(entry.first_observed_at, entry.last_observed_at) <= 0 && compareTime(entry.last_observed_at, r.evaluated_at) <= 0 &&
+          (index === 0 || order(entries[index - 1]) < order(entry) || (order(entries[index - 1]) === order(entry) &&
+            byCodePoint(...[entries[index - 1], entry].map((row) => [row.provider, row.endpoint_host, row.subject ?? ''].join('\n'))) < 0))) &&
+        inOrder(r.finding_codes, SHADOW_FINDINGS) && isWithin(entries.map((entry) => entry.finding), r.finding_codes) &&
+        (r.diff_entries_truncated || (sameSet(r.finding_codes, entries.map((entry) => entry.finding)) &&
+          listedRequests('undeclared_shadow_provider') === shadow)) &&
+        (shadow > 0n) === r.finding_codes.includes('undeclared_shadow_provider') &&
+        (drift > 0n) === namesAny(r.finding_codes, SHADOW_FINDINGS.slice(1)) &&
+        sameValues(r.advisories, SHADOW_ADVISORIES.filter((_code, index) => [r.silent_declared_systems.length > 0, model > 0n, region > 0n][index])) &&
+        r.verdict === (shadow > 0n ? 'shadow_exposure_detected' : drift > 0n ? 'drift_detected' : 'reconciled_clean') &&
+        isLowerHex(r.reconciliation_digest, 64) && isText(r.honesty_boundary);
+    }],
+    ['only provider slugs, DNS host names, model tokens, identifiers, statuses, and instants of the published forms in its reconciliation_id, difference entries and silent systems, and no IP address literal in any identifier it repeats',
+      (r) => echoable(SHADOW_IDENTIFIER_RE, r.reconciliation_id) &&
+        r.diff_entries.every((entry) => echoable(SHADOW_PROVIDER_RE, entry.provider) && echoable(SHADOW_HOST_RE, entry.endpoint_host) &&
+          (entry.system_id === null || echoable(SHADOW_IDENTIFIER_RE, entry.system_id)) && SHADOW_SUBJECTS[entry.finding](entry.subject)) &&
+        r.silent_declared_systems.every((id) => echoable(SHADOW_IDENTIFIER_RE, id))],
+  ]],
+  // A clause marked evidenced must have been observed over every unit it counts, the current month is only provisional, and the pack
+  // never claims more than continuous evidence within its stated coverage.
+  ['board_assurance_pack', [
+    ['clause statuses, coverage, negative space, findings, verdict, and period that agree with each other, at most the claim ceiling, and never the forbidden claim word', (r) => {
+      const { coverage, clauses } = r;
+      const tier = BOARD_TIER_FIELDS[r.audience_tier];
+      const raised = new Set(clauses.flatMap((clause) => clause.finding_codes));
+      if (coverage.blind_spots.length > 0) raised.add('blind_spot_declared');
+      if (coverage.going_dark_hosts > 0) raised.add('going_dark_hosts');
+      if (coverage.total_fleet_hosts === 0) raised.add('zero_fleet_denominator');
+      else if (coverage.assessed_hosts < coverage.total_fleet_hosts) raised.add('unassessed_fleet_hosts');
+      const provisional = r.period === r.evaluated_at.slice(0, 7);
+      const verdict = raised.has('fake_green_denominator_mismatch') ? 'refuse_incomplete_evidence'
+        : raised.size > 0 ? 'gaps_or_blind_spots_recorded' : provisional ? 'provisional_within_stated_coverage' : 'evidenced_within_stated_coverage';
+      const [start, end] = monthOf(r.period);
+      const refused = verdict === 'refuse_incomplete_evidence';
+      const validated = (clause) => (clause.status !== 'evidenced' ? clause.status
+        : clause.finding_codes.includes('fake_green_denominator_mismatch') ? 'rejected_evidenced' : 'validated_evidenced');
+      return tier !== undefined && r.claim_ceiling === BOARD_CLAIM_CEILING && isText(r.honesty_boundary) &&
+        r.claim_ceiling_footer === BOARD_FOOTERS[refused ? 'refused' : provisional ? 'provisional' : 'sealed'] &&
+        !boardContentText(r).includes(FORBIDDEN_CLAIM_WORD) &&
+        Object.keys(r.clause_summary).length === VALIDATED_CLAUSE_STATES.length &&
+        clauses.every((clause) => clause.validated_status === validated(clause)) &&
+        VALIDATED_CLAUSE_STATES.every((state) => r.clause_summary[state] === countOf(clauses, 'validated_status', state)) &&
+        coverage.assessed_hosts <= coverage.total_fleet_hosts && coverage.going_dark_hosts <= coverage.total_fleet_hosts &&
+        coverage.fleet_coverage_bps === shareOf(BigInt(coverage.assessed_hosts), BigInt(coverage.total_fleet_hosts)) &&
+        isListOf(clauses, r.clause_count) && CLAUSE_STATUSES.every((status) => r.clause_status_counts[status] === countOf(clauses, 'status', status)) &&
+        Object.keys(r.clause_status_counts).length === CLAUSE_STATUSES.length && clauses.every((clause, index) => {
+          const { status, observed_units: observed, total_units: whole } = clause;
+          const findings = [
+            ...(status === 'evidenced' && (whole === 0 || observed === 0 || observed < whole) ? ['fake_green_denominator_mismatch'] : []),
+            ...(status === 'not_assessed' && clause.not_assessed_reason === null ? ['unexplained_not_assessed_clause'] : []),
+            ...(status === 'gap_observed' ? ['gap_observed_clause'] : []), ...(status === 'partially_evidenced' ? ['partially_evidenced_clause'] : []),
+            ...(status === 'not_assessed' ? ['not_assessed_clause'] : []),
+          ];
+          return CLAUSE_STATUSES.includes(status) && observed <= whole && sameValues(clause.finding_codes, findings) &&
+            clause.unit_coverage_bps === (whole === 0 ? null : floorDiv(BigInt(observed) * 10_000n, whole)) &&
+            (clause.not_assessed_reason === null || (status === 'not_assessed' && isText(clause.not_assessed_reason))) &&
+            (index === 0 || byCodePoint(...[clauses[index - 1], clause].map((row) => `${row.framework_id}\n${row.clause_id}`)) < 0);
+        }) &&
+        isListOf(r.negative_space, r.negative_space_count) && ascending(idsOf(r.negative_space, 'constraint_id')) &&
+        r.negative_space.every((item) => tier.slice(0, 3).every((field) => isText(item[field])) && isWithin(Object.keys(item), tier)) &&
+        sameValues(r.finding_codes, BOARD_FINDINGS.filter((code) => raised.has(code))) && r.verdict === verdict &&
+        r.provisional === provisional && r.period_state === (provisional ? (refused ? 'open_month_refused' : 'open_month_provisional')
+          : refused ? 'closed_month_refused' : 'closed_month_sealed') &&
+        r.sealed === (!provisional && !refused) && r.sealed === (r.period_state === 'closed_month_sealed') &&
+        (r.verdict === 'refuse_incomplete_evidence') === (r.period_state === 'closed_month_refused' || r.period_state === 'open_month_refused') &&
+        r.period_start === start && r.period_end === end && compareTime(r.evaluated_at, start) >= 0 &&
+        r.observed_through === (compareTime(r.evaluated_at, end) < 0 ? r.evaluated_at : end) && isLowerHex(r.negative_space_commitment_sha256, 64);
+    }],
   ]],
 ]);
 

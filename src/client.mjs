@@ -3,8 +3,19 @@
 
 import { COMPUTE_DOCUMENT_SCHEMAS } from './compute-schemas.mjs';
 import {
+  BENFORD_EXPECTED_PU,
+  BOARD_FINDINGS,
+  BOARD_TIER_FIELDS,
   CLASSIFICATIONS,
+  CLAUSE_STATUSES,
+  FHIR_RESOURCE_COUNTS,
+  MAX_DIFF_ENTRIES,
   PACKAGE_VERSION,
+  PROCUREMENT_SIGNALS,
+  SHADOW_ADVISORIES,
+  SHADOW_FINDINGS,
+  STRONG_SIGNALS,
+  VALIDATED_CLAUSE_STATES,
   WASM_SHA256,
   canonicalize,
   compareTime,
@@ -328,6 +339,420 @@ const firstRefusal = (...checks) => (receipt) => {
   return null;
 };
 
+// --- The parser and assurance APIs ---------------------------------------------------------------------------------------------
+// What a receipt repeats of the request is held to it, and what follows from the request alone is worked out again here, by the
+// rules of the API. Each check reads the request only once a receipt has come, so a request that the API refuses is still sent and
+// refused there, and the caller sees its reasons.
+const REPLAY_WINDOW = 64n;
+const DAY_MS = 86_400_000;
+// What the API takes for a policy member that a request leaves out.
+const WASM_POLICY_DEFAULTS = Object.freeze({
+  max_memory_pages: 16, allow_floats: false, allow_indirect_calls: false, allow_imports: false, max_functions: 64,
+});
+const HEADER_POLICY_DEFAULTS = Object.freeze({ allow_trailing_bytes: false, max_tensors: 2_048, max_metadata_entries: 512 });
+const DICOM_POLICY_DEFAULTS = Object.freeze({ allow_phi: false, max_dimension: 8192, max_elements: 4096, compute_scrub_commitment: true });
+const SBOM_POLICY_DEFAULTS = Object.freeze({ max_age_days: 90, require_strong_hashes: true, require_vulnerabilities_statement: false });
+const PROOF_DEFAULT_AXIOMS = Object.freeze([
+  'propext', 'Quot.sound', 'Classical.choice', 'FunctionalExtensionality', 'Eq.rec', 'PropExt', 'Classical_Prop.classic',
+]);
+const DEFAULT_EVIDENCE_AGE_DAYS = 365;
+const MAX_REPORTED_EXPIRED = 64;
+// The resources that a bundle counts as supporting, and the bundle types that it can name.
+const FHIR_SUPPORTING = Object.freeze(['Practitioner', 'PractitionerRole', 'Organization', 'Location', 'Medication', 'Device', 'Specimen', 'Binary']);
+const FHIR_BUNDLE_TYPES = Object.freeze([
+  'document', 'message', 'transaction', 'transaction-response', 'batch', 'batch-response', 'history', 'searchset', 'collection',
+]);
+// The rules of the procurement screen: the share of the threshold where a split window begins, and the scores of its verdicts.
+const BENFORD_MIN_SAMPLE = 110;
+const SPLIT_WINDOW_PERCENT = 85n;
+const SPLIT_MIN_RECORDS = 3;
+const SPLIT_MIN_SHARE_PERCENT = 20;
+const LOW_RECOMPETE_PU = 3_000;
+const ELEVATED_SCORE = 2_000;
+const HIGH_SCORE = 4_000;
+
+const EVEN_HEX_RE = /^(?:[0-9a-f]{2})+$/;
+const byCodePoint = (left, right) => (left < right ? -1 : left > right ? 1 : 0);
+const bytesOfHex = (hex) => (typeof hex === 'string' && EVEN_HEX_RE.test(hex) ? Uint8Array.from(hex.match(/../g), (pair) => parseInt(pair, 16)) : null);
+const joinBytes = (parts) => {
+  const joined = new Uint8Array(parts.reduce((total, part) => total + part.length, 0));
+  parts.reduce((at, part) => (joined.set(part, at), at + part.length), 0);
+  return joined;
+};
+// The API takes an instant only as YYYY-MM-DDTHH:MM:SS[.sss]Z and signs it back with milliseconds. Anything else throws, and the
+// receipt is then refused as one that cannot be held to the request.
+const instantMs = (text) => {
+  const ms = typeof text === 'string' ? Date.parse(text) : NaN;
+  if (Number.isNaN(ms)) throw new RangeError('not an instant');
+  return ms;
+};
+const isoOf = (text) => new Date(instantMs(text)).toISOString();
+const sumOf = (values) => values.reduce((total, value) => total + value, 0n);
+const shareBps = (part, whole) => Number((part * 10_000n) / whole);
+// The same share of two counts, worked out in exact integers, so a count past 2^53 / 10,000 loses nothing.
+const countShareBps = (part, whole) => shareBps(BigInt(part), BigInt(whole));
+
+// A bind check that holds each member of what workOut() returns to the member of the receipt with that name, compared in RFC 8785
+// form, and names the first that disagrees.
+const expectWorkedOut = (kind, workOut) => (receipt) => {
+  const expected = workOut();
+  const field = Object.keys(expected).find((name) => receipt[name] === undefined || canonicalize(receipt[name]) !== canonicalize(expected[name]));
+  return field === undefined ? null : `Signed ${kind} receipt ${field} disagrees with submitted request.`;
+};
+// A bind check that holds when holds(receipt) is true, and otherwise says which part of the receipt disagrees.
+const expectHolds = (kind, what, holds) => (receipt) => (holds(receipt) === true
+  ? null : `Signed ${kind} receipt ${what} disagrees with submitted request.`);
+
+// The replay window after a frame, by the rules of the API, or null where its number was seen before or is too old to tell. Bit n
+// stands for the number n below the highest one.
+function replayWindowAfter({ sequence_number: sequence, high_water_mark: highest, seen_bitmap_hex: seen }) {
+  const ahead = BigInt(sequence) - BigInt(highest);
+  let bitmap = BigInt(`0x${seen}`);
+  if (ahead > 0n) bitmap = ahead >= REPLAY_WINDOW ? 1n : BigInt.asUintN(64, bitmap << ahead) | 1n;
+  else {
+    if (-ahead >= REPLAY_WINDOW) return null;
+    const bit = 1n << -ahead;
+    if ((bitmap & bit) !== 0n) return null;
+    bitmap |= bit;
+  }
+  return { high_water_mark: Math.max(sequence, highest), seen_bitmap_hex: bitmap.toString(16).padStart(16, '0') };
+}
+
+// Basis points of a whole given out by largest remainder, ties to the earlier vendor, as the API gives them.
+function largestRemainderShares(weights) {
+  const whole = sumOf(weights);
+  const parts = weights.map((weight) => (10_000n * weight) / whole);
+  let left = 10_000n - sumOf(parts);
+  const order = weights.map((weight, index) => ({ index, rest: (10_000n * weight) % whole }))
+    .sort((a, b) => (a.rest === b.rest ? a.index - b.index : a.rest > b.rest ? -1 : 1));
+  for (const { index } of order) {
+    if (left === 0n) break;
+    parts[index] += 1n;
+    left -= 1n;
+  }
+  return parts.map(Number);
+}
+
+const larger = (left, right) => (left > right ? left : right);
+// The drift recurrence of the API on the residuals and intrusion shares of a request: S+ and S- grow by what passes the baseline and
+// its slack, never fall below zero, and trip at the threshold. An intrusion share at its own threshold trips it as well.
+function cusumOf(input) {
+  const [baseline, slack, threshold] = [input.baseline, input.slack, input.drift_threshold].map(BigInt);
+  const intrusionThreshold = input.intrusion_threshold === undefined ? null : BigInt(input.intrusion_threshold);
+  let [positive, negative, peakPositive, peakNegative, peakIntrusion, trip] = [0n, 0n, 0n, 0n, null, null];
+  const steps = [0, 0, 0];
+  for (const { seq, residual, intrusion } of input.observations) {
+    const value = BigInt(residual);
+    positive = larger(0n, positive + (value - baseline) - slack);
+    negative = larger(0n, negative + (baseline - value) - slack);
+    [peakPositive, peakNegative] = [larger(peakPositive, positive), larger(peakNegative, negative)];
+    const share = intrusion === undefined ? null : BigInt(intrusion);
+    if (share !== null) peakIntrusion = peakIntrusion === null ? share : larger(peakIntrusion, share);
+    const causes = [];
+    if (share !== null && intrusionThreshold !== null && share >= intrusionThreshold) {
+      causes.push('subspace_intrusion');
+      steps[2]++;
+    }
+    if (positive >= threshold) steps[0]++;
+    if (negative >= threshold) steps[1]++;
+    if (positive >= threshold || negative >= threshold) causes.push('residual_drift');
+    if (trip === null && causes.length > 0) {
+      trip = { seq, causes, positive: String(positive), negative: String(negative), intrusion: share === null ? null : String(share) };
+    }
+  }
+  return {
+    scale_denom: input.scale_denom ?? 10_000, baseline: String(baseline), slack: String(slack), drift_threshold: String(threshold),
+    intrusion_threshold: intrusionThreshold === null ? null : String(intrusionThreshold), observation_count: input.observations.length,
+    tripped: trip !== null, trip_seq: trip?.seq ?? null, trip_cause: trip?.causes[0] ?? null, trip_causes: trip?.causes ?? [],
+    trip_positive: trip?.positive ?? null, trip_negative: trip?.negative ?? null, trip_intrusion: trip?.intrusion ?? null,
+    steps_at_or_over_positive: steps[0], steps_at_or_over_negative: steps[1], steps_at_or_over_intrusion: steps[2],
+    peak_positive: String(peakPositive), peak_negative: String(peakNegative), final_positive: String(positive),
+    final_negative: String(negative), peak_intrusion: peakIntrusion === null ? null : String(peakIntrusion),
+  };
+}
+
+// The certificate check of the API for max c.x subject to Ax <= b and x >= 0, with its dual, all at one integer scale.
+function lpOf(input) {
+  const scale = BigInt(input.scale_denom ?? 1);
+  const [c, b, x, y] = [input.c, input.b, input.x, input.y].map((list) => list.map(BigInt));
+  const rows = input.a_rows.map((row) => row.map(BigInt));
+  const limit = BigInt(input.max_duality_gap ?? 0);
+  const ax = rows.map((row) => row.reduce((total, a, i) => total + a * x[i], 0n));
+  const aty = c.map((_c, i) => rows.reduce((total, row, j) => total + row[i] * y[j], 0n));
+  const over = ax.map((value, j) => value - b[j] * scale).filter((value) => value > 0n);
+  const under = aty.map((value, i) => c[i] * scale - value).filter((value) => value > 0n);
+  const most = (list) => list.reduce(larger, 0n);
+  const primal = c.reduce((total, value, i) => total + value * x[i], 0n);
+  const dual = b.reduce((total, value, j) => total + value * y[j], 0n);
+  const gap = dual - primal;
+  const slackness = y.filter((value, j) => value * (b[j] * scale - ax[j]) !== 0n).length +
+    x.filter((value, i) => value * (aty[i] - c[i] * scale) !== 0n).length;
+  const [primalNegative, dualNegative] = [x, y].map((list) => list.filter((value) => value < 0n).length);
+  const infeasible = primalNegative + over.length + dualNegative + under.length > 0 || gap < 0n;
+  return {
+    scale_denom: Number(scale), variable_count: c.length, constraint_count: b.length, primal_negative_count: primalNegative,
+    primal_violation_count: over.length, max_primal_violation: String(most(over)), dual_negative_count: dualNegative,
+    dual_violation_count: under.length, max_dual_violation: String(most(under)), primal_objective: String(primal),
+    dual_objective: String(dual), duality_gap: String(gap), max_duality_gap: String(limit), complementary_slackness_violations: slackness,
+    certificate_status: infeasible ? 'infeasible' : gap > limit ? 'gap_exceeded' : 'optimal_within_gap',
+  };
+}
+
+// Everything a procurement screen signs about the submitted rows, worked out from them as the API does it: the vendors in code
+// point order of their identifiers, which fixes how the remainders are given out, one award per award_seq, and the signals in
+// their published order.
+function procurementOf({ approval_threshold_minor_units: limit, records }) {
+  const vendorIds = [...new Set(records.map((record) => record.vendor_id))].sort(byCodePoint);
+  const spend = vendorIds.map(() => 0n);
+  const won = vendorIds.map(() => 0);
+  const groups = vendorIds.map(() => null);
+  for (const record of records) {
+    const index = vendorIds.indexOf(record.vendor_id);
+    spend[index] += BigInt(record.amount_minor_units);
+    won[index]++;
+    groups[index] = record.connected_group ?? groups[index];
+  }
+  const total = sumOf(spend);
+  const shares = largestRemainderShares(spend);
+  const hhi = Number((sumOf(spend.map((amount) => amount * amount)) * 10_000n) / (total * total));
+  const band = hhi < 1_500 ? 'competitive' : hhi < 2_500 ? 'moderately_concentrated' : 'highly_concentrated';
+  const maxShare = Math.max(...shares);
+  const equalShare = countShareBps(1, vendorIds.length);
+
+  const awards = new Map();
+  for (const record of records) if (!awards.has(record.award_seq)) awards.set(record.award_seq, record);
+  const ordered = [...awards.keys()].sort((left, right) => left - right).map((seq) => awards.get(seq));
+  let [run, longest, links] = [1, 1, 0];
+  ordered.forEach((award, at) => {
+    if (at === 0) return;
+    if (award.vendor_id !== ordered[at - 1].vendor_id) {
+      run = 1;
+      return;
+    }
+    links++;
+    run++;
+    longest = Math.max(longest, run);
+  });
+  const recompetes = ordered.filter((award) => award.is_recompete === true).length;
+  const recompeteRate = countShareBps(recompetes, ordered.length);
+
+  const threshold = limit === undefined ? null : BigInt(limit);
+  const windowCount = threshold === null ? 0 : records.filter(({ amount_minor_units: amount }) =>
+    BigInt(amount) * 100n >= threshold * SPLIT_WINDOW_PERCENT && BigInt(amount) < threshold).length;
+  const clustering = threshold !== null &&
+    (windowCount >= SPLIT_MIN_RECORDS || windowCount * 100 >= records.length * SPLIT_MIN_SHARE_PERCENT);
+
+  let [pairs, grouped] = [0, 0];
+  groups.forEach((group, index) => {
+    if (group === null) return;
+    grouped++;
+    pairs += groups.slice(index + 1).filter((other) => other === group).length;
+  });
+  const duplicates = records.length - new Set(records.map((record) => record.invoice_id)).size;
+
+  const digits = Array(9).fill(0);
+  for (const { amount_minor_units: amount } of records) digits[Number(String(BigInt(amount))[0]) - 1]++;
+  const observed = digits.map((count) => countShareBps(count, records.length));
+  const mad = Math.floor(observed.reduce((sum, share, index) => sum + Math.abs(share - BENFORD_EXPECTED_PU[index]), 0) / 9);
+  const eligible = records.length >= BENFORD_MIN_SAMPLE;
+  const conformity = !eligible ? 'insufficient_sample' : mad < 60 ? 'close' : mad < 120 ? 'acceptable' : mad < 200 ? 'marginal' : 'nonconforming';
+  const composite = Math.min(10_000, Math.floor((hhi * 4 + Math.min(links * 1_000, 4_000) + (recompeteRate < LOW_RECOMPETE_PU ? 3_000 : 0)) / 7));
+
+  const raised = new Set([
+    conformity === 'nonconforming' && 'benford_nonconforming', conformity === 'marginal' && 'benford_marginal',
+    band !== 'competitive' && band, links > 0 && longest >= 3 && 'consecutive_award_streak',
+    recompeteRate < LOW_RECOMPETE_PU && 'low_recompete_rate', clustering && 'split_threshold_clustering',
+    pairs > 0 && 'connected_suppliers', duplicates > 0 && 'duplicate_invoice_id',
+  ]);
+  const signals = PROCUREMENT_SIGNALS.filter((code) => raised.has(code));
+  const strong = signals.filter((code) => STRONG_SIGNALS.includes(code)).length;
+  return {
+    record_count: records.length,
+    vendor_count: vendorIds.length,
+    total_minor_units: String(total),
+    vendors: vendorIds.map((id, index) => ({
+      vendor_sha256: sha256Hex(id), award_rows: won[index], amount_minor_units: String(spend[index]), share_bp: shares[index],
+    })).sort((left, right) => right.share_bp - left.share_bp || byCodePoint(left.vendor_sha256, right.vendor_sha256)),
+    benford: {
+      eligible, sample_size: records.length, minimum_sample: BENFORD_MIN_SAMPLE, digit_counts: digits, observed_pu: observed,
+      expected_pu: BENFORD_EXPECTED_PU, mad_pu: mad, conformity,
+    },
+    concentration: { hhi, band, max_share_bp: maxShare, equal_share_bp: equalShare, uniformity_deviation_bp: Math.max(0, maxShare - equalShare) },
+    awards: {
+      competition_count: ordered.length, collapsed_rows: records.length - ordered.length, consecutive_award_run: longest,
+      consecutive_award_links: links, recompete_count: recompetes, recompete_rate_pu: recompeteRate,
+    },
+    split_threshold: threshold === null ? null : {
+      threshold_minor_units: String(threshold), window_floor_minor_units: String((threshold * SPLIT_WINDOW_PERCENT + 99n) / 100n),
+      window_count: windowCount, window_share_bps: countShareBps(windowCount, records.length), clustering,
+    },
+    connected: { suppliers_with_known_group: grouped, connected_supplier_pairs: pairs },
+    duplicate_invoice_count: duplicates,
+    composite_risk_score: composite,
+    signals,
+    verdict: composite >= HIGH_SCORE || strong >= 2 ? 'high_signal_review'
+      : composite >= ELEVATED_SCORE || strong === 1 ? 'elevated_review' : 'low_signal',
+  };
+}
+
+// Everything a shadow reconciliation signs about the two submitted lists, worked out from them as the API does it. A system is
+// found by provider and endpoint host as written, and its findings by exact model and region strings. Each difference entry
+// gathers the events of one finding and subject.
+function shadowOf({ reconciliation_id: id, evaluated_at: evaluatedAt, declared_systems: systems, observed_events: events }) {
+  const evaluated = instantMs(evaluatedAt);
+  const endpointOf = (item) => `${item.provider}\n${item.endpoint_host}`;
+  const byEndpoint = new Map(systems.map((system) => [endpointOf(system), system]));
+  const entries = new Map();
+  const record = (finding, event, system, subject) => {
+    const key = [finding, event.provider, event.endpoint_host, subject ?? ''].join('\n');
+    const at = instantMs(event.observed_at);
+    const entry = entries.get(key) ?? {
+      finding, system_id: system?.system_id ?? null, provider: event.provider, endpoint_host: event.endpoint_host, subject,
+      events: 0, requests: 0n, first: at, last: at, actors: new Set(),
+    };
+    entries.set(key, entry);
+    entry.events++;
+    entry.requests += BigInt(event.request_count);
+    [entry.first, entry.last] = [Math.min(entry.first, at), Math.max(entry.last, at)];
+    if (event.actor_hash !== undefined) entry.actors.add(event.actor_hash);
+  };
+  const sums = { total: 0n, shadow: 0n, drift: 0n, governed: 0n, model: 0n, region: 0n };
+  const seen = new Set();
+  const raised = new Set();
+  for (const event of events) {
+    const requests = BigInt(event.request_count);
+    sums.total += requests;
+    const system = byEndpoint.get(endpointOf(event));
+    if (system === undefined) {
+      record('undeclared_shadow_provider', event, null, null);
+      raised.add('undeclared_shadow_provider');
+      sums.shadow += requests;
+      continue;
+    }
+    seen.add(system.system_id);
+    const found = [];
+    if (system.status !== 'active') found.push(['retired_or_suspended_active', system.status]);
+    if (event.model === undefined) sums.model += requests;
+    else if (!system.approved_models.includes(event.model)) found.push(['unapproved_model_drift', event.model]);
+    if (event.region === undefined) sums.region += requests;
+    else if (!system.allowed_regions.includes(event.region)) found.push(['unapproved_region_drift', event.region]);
+    if (system.status === 'active' && system.attestation_expires_at !== undefined && instantMs(system.attestation_expires_at) < evaluated) {
+      found.push(['expired_attestation_active', isoOf(system.attestation_expires_at)]);
+    }
+    for (const [finding, subject] of found) {
+      record(finding, event, system, subject);
+      raised.add(finding);
+    }
+    if (found.length > 0) sums.drift += requests;
+    else sums.governed += requests;
+  }
+  const silent = systems.filter((system) => system.status === 'active' && !seen.has(system.system_id))
+    .map((system) => system.system_id).sort(byCodePoint);
+  const order = (finding) => SHADOW_FINDINGS.indexOf(finding);
+  const diff = [...entries.values()].sort((left, right) => order(left.finding) - order(right.finding) ||
+    byCodePoint(left.provider, right.provider) || byCodePoint(left.endpoint_host, right.endpoint_host) ||
+    byCodePoint(left.subject ?? '', right.subject ?? '')).map((entry) => ({
+    finding: entry.finding, system_id: entry.system_id, provider: entry.provider, endpoint_host: entry.endpoint_host,
+    subject: entry.subject, event_count: entry.events, request_count: String(entry.requests),
+    first_observed_at: new Date(entry.first).toISOString(), last_observed_at: new Date(entry.last).toISOString(),
+    distinct_actor_count: entry.actors.size,
+  }));
+  const advised = new Set([silent.length > 0 && 'silent_declared_system', sums.model > 0n && 'model_unreported',
+    sums.region > 0n && 'region_unreported']);
+  return {
+    evaluated_at: isoOf(evaluatedAt),
+    declared_system_count: systems.length,
+    active_system_count: systems.filter((system) => system.status === 'active').length,
+    observed_event_count: events.length,
+    total_observed_requests: String(sums.total),
+    shadow_requests: String(sums.shadow),
+    drift_requests: String(sums.drift),
+    governed_requests: String(sums.governed),
+    model_unreported_requests: String(sums.model),
+    region_unreported_requests: String(sums.region),
+    shadow_share_bps: shareBps(sums.shadow, sums.total),
+    drift_share_bps: shareBps(sums.drift, sums.total),
+    governed_share_bps: shareBps(sums.governed, sums.total),
+    silent_declared_systems: silent,
+    diff_entry_count: diff.length,
+    diff_entries_truncated: diff.length > MAX_DIFF_ENTRIES,
+    diff_entries: diff.slice(0, MAX_DIFF_ENTRIES),
+    // Over every entry, so a truncated list is still held to all of them.
+    reconciliation_digest: documentHash({ reconciliation_id: id, evaluated_at: isoOf(evaluatedAt), diff, silent }),
+    finding_codes: SHADOW_FINDINGS.filter((code) => raised.has(code)),
+    advisories: SHADOW_ADVISORIES.filter((code) => advised.has(code)),
+    verdict: raised.has('undeclared_shadow_provider') ? 'shadow_exposure_detected'
+      : SHADOW_FINDINGS.slice(1).some((code) => raised.has(code)) ? 'drift_detected' : 'reconciled_clean',
+  };
+}
+
+// Everything a board pack signs about the submitted period, coverage, clauses and declarations, worked out from them as the API
+// does it. The clauses go in code point order of framework and clause, the declarations in that of their constraint, and each tier
+// shows the members it names of what was declared. A clause sent as evidenced is validated as evidenced only when it was observed
+// over every unit it counts, and is rejected otherwise.
+function boardOf({ period, evaluated_at: evaluatedAt, audience_tier: tier, coverage, clause_observations: clauses, negative_space_declarations: declarations }) {
+  const evaluated = instantMs(evaluatedAt);
+  const [year, month] = [Number(period.slice(0, 4)), Number(period.slice(5))];
+  const [start, end] = [Date.UTC(year, month - 1, 1), Date.UTC(year, month, 1)];
+  const provisional = period === new Date(evaluated).toISOString().slice(0, 7);
+  const raised = new Set();
+  const counts = Object.fromEntries(CLAUSE_STATUSES.map((status) => [status, 0]));
+  const rows = clauses.map((clause) => {
+    counts[clause.status]++;
+    const reason = typeof clause.not_assessed_reason === 'string' && ![...clause.not_assessed_reason].every((c) => c === ' ')
+      ? clause.not_assessed_reason : null;
+    const findings = new Set([
+      clause.status === 'evidenced' && (clause.total_units === 0 || clause.observed_units === 0 || clause.observed_units < clause.total_units) &&
+        'fake_green_denominator_mismatch',
+      clause.status === 'not_assessed' && 'not_assessed_clause', clause.status === 'not_assessed' && reason === null && 'unexplained_not_assessed_clause',
+      clause.status === 'gap_observed' && 'gap_observed_clause', clause.status === 'partially_evidenced' && 'partially_evidenced_clause',
+    ]);
+    for (const code of BOARD_FINDINGS) if (findings.has(code)) raised.add(code);
+    return {
+      clause_id: clause.clause_id, framework_id: clause.framework_id, status: clause.status,
+      validated_status: clause.status !== 'evidenced' ? clause.status
+        : findings.has('fake_green_denominator_mismatch') ? 'rejected_evidenced' : 'validated_evidenced',
+      observed_units: clause.observed_units, total_units: clause.total_units,
+      unit_coverage_bps: clause.total_units === 0 ? null : countShareBps(clause.observed_units, clause.total_units),
+      not_assessed_reason: clause.status === 'not_assessed' ? reason : null, finding_codes: BOARD_FINDINGS.filter((code) => findings.has(code)),
+    };
+  }).sort((left, right) => byCodePoint(left.framework_id, right.framework_id) || byCodePoint(left.clause_id, right.clause_id));
+  if (coverage.blind_spots.length > 0) raised.add('blind_spot_declared');
+  if (coverage.going_dark_hosts > 0) raised.add('going_dark_hosts');
+  if (coverage.total_fleet_hosts === 0) raised.add('zero_fleet_denominator');
+  else if (coverage.assessed_hosts < coverage.total_fleet_hosts) raised.add('unassessed_fleet_hosts');
+  const sorted = [...declarations].sort((left, right) => byCodePoint(left.constraint_id, right.constraint_id));
+  const finding_codes = BOARD_FINDINGS.filter((code) => raised.has(code));
+  const verdict = raised.has('fake_green_denominator_mismatch') ? 'refuse_incomplete_evidence'
+    : finding_codes.length > 0 ? 'gaps_or_blind_spots_recorded'
+      : provisional ? 'provisional_within_stated_coverage' : 'evidenced_within_stated_coverage';
+  return {
+    period_start: new Date(start).toISOString(),
+    period_end: new Date(end).toISOString(),
+    evaluated_at: new Date(evaluated).toISOString(),
+    observed_through: new Date(Math.min(evaluated, end)).toISOString(),
+    period_state: provisional ? (verdict === 'refuse_incomplete_evidence' ? 'open_month_refused' : 'open_month_provisional')
+      : verdict === 'refuse_incomplete_evidence' ? 'closed_month_refused' : 'closed_month_sealed',
+    provisional,
+    sealed: !provisional && verdict !== 'refuse_incomplete_evidence',
+    coverage: {
+      assessed_hosts: coverage.assessed_hosts, total_fleet_hosts: coverage.total_fleet_hosts, going_dark_hosts: coverage.going_dark_hosts,
+      fleet_coverage_bps: coverage.total_fleet_hosts === 0 ? 0 : countShareBps(coverage.assessed_hosts, coverage.total_fleet_hosts),
+      blind_spots: coverage.blind_spots.map(({ scope, reason }) => ({ scope, reason })),
+    },
+    clause_count: clauses.length,
+    clause_status_counts: counts,
+    clause_summary: Object.fromEntries(VALIDATED_CLAUSE_STATES.map((state) => [state, rows.filter((row) => row.validated_status === state).length])),
+    clauses: rows,
+    negative_space_count: declarations.length,
+    negative_space: sorted.map((item) => Object.fromEntries(BOARD_TIER_FIELDS[tier].filter((field) => item[field] !== undefined)
+      .map((field) => [field, item[field]]))),
+    negative_space_commitment_sha256: documentHash(sorted),
+    finding_codes,
+    verdict,
+  };
+}
+
 // Members of a payee_shield receipt that hold a digest, a time, or an amount, and the signatures, which are not text. The
 // digits in one are no account number, so each is left out of the search for as long as it has that form. Everything else is
 // searched, payment_id and matched_known_payee_id included. Sixty-four decimal digits are a padded number and not a digest,
@@ -450,7 +875,7 @@ const NO_INTEGER_POLICY = Object.freeze({
   exactNumbers: false,
 });
 
-// The thirty-two stateless compute endpoints, one row each. The client methods, the MCP exact-integer guard, and the CLI
+// The forty-six stateless compute endpoints, one row each. The client methods, the MCP exact-integer guard, and the CLI
 // commands all read this table, so none of them can disagree about a path, a receipt kind, or an integer policy.
 // echoes: required request members the receipt repeats. optionalEchoes: members it repeats when the request sent them,
 // and otherwise fills with the API's own default. bind: optional extra check, built from the request before it is sent.
@@ -1161,6 +1586,297 @@ export const COMPUTE_OPERATIONS = Object.freeze([
       );
     },
   },
+  {
+    method: 'auditWasmBounds',
+    tool: 'audit_wasm_bounds',
+    api: 'wasm_bounds_gate',
+    path: '/v1/security/wasm-bounds',
+    kind: 'wasm_bounds_gate',
+    schema: 'presencis-wasm-bounds-v1',
+    label: 'WebAssembly bounds audit',
+    exactNumbers: true,
+    echoes: ['audit_id'],
+    // The module is decoded from the base64 that was sent, so the receipt answers for those bytes and that policy.
+    bind: (payload) => expectWorkedOut('wasm_bounds_gate', () => {
+      const module = decodeStrictBase64(payload.module_base64);
+      return { policy: { ...WASM_POLICY_DEFAULTS, ...payload.policy }, module_sha256: sha256Hex(module), module_bytes: module.length };
+    }),
+  },
+  {
+    method: 'checkCommandGrammar',
+    tool: 'check_command_grammar',
+    api: 'command_grammar_guard',
+    path: '/v1/safety/command-grammar',
+    kind: 'command_grammar_guard',
+    schema: 'presencis-command-grammar-v1',
+    label: 'Command grammar check',
+    exactNumbers: true,
+    echoes: ['check_id', 'profile'],
+    bind: (payload) => expectWorkedOut('command_grammar_guard', () => ({
+      root_type: payload.root_type ?? payload.profile,
+      token_count: payload.tokens.length,
+    })),
+  },
+  {
+    method: 'auditModelHeader',
+    tool: 'audit_model_header',
+    api: 'model_header_audit',
+    path: '/v1/security/model-header',
+    kind: 'model_header_audit',
+    schema: 'presencis-model-header-v1',
+    label: 'Model header audit',
+    exactNumbers: true,
+    echoes: ['audit_id', 'format', 'declared_file_bytes'],
+    bind: (payload) => expectWorkedOut('model_header_audit', () => {
+      const header = decodeStrictBase64(payload.header_base64);
+      return {
+        policy: { ...HEADER_POLICY_DEFAULTS, ...payload.policy, required_alignment: payload.policy?.required_alignment ?? null },
+        header_sha256: sha256Hex(header),
+      };
+    }),
+  },
+  {
+    method: 'guardWireFrame',
+    tool: 'guard_wire_frame',
+    api: 'wire_protocol_guard',
+    path: '/v1/industrial/wire-protocol',
+    kind: 'wire_protocol_guard',
+    schema: 'presencis-wire-protocol-v1',
+    label: 'Wire frame guard',
+    exactNumbers: true,
+    echoes: ['guard_id', 'profile'],
+    bind: (payload) => firstRefusal(
+      expectWorkedOut('wire_protocol_guard', () => {
+        const frame = bytesOfHex(payload.frame_hex);
+        return { frame_sha256: sha256Hex(frame), frame_bytes: frame.length };
+      }),
+      // A frame that cannot be read uses up no number. One that can is admitted only where its number is new to the window that
+      // was sent, and the window after it is the one the API works out.
+      expectHolds('wire_protocol_guard', 'replay window', ({ replay_checked: checked, replay_admitted: admitted, replay_window_after: after, failure_code: failure }) => {
+        if (payload.replay_guard === undefined) return checked === false && admitted === null && after === null;
+        if (checked === false) return admitted === null && after === null && failure !== null && failure !== 'replay_detected';
+        const expected = replayWindowAfter(payload.replay_guard);
+        return checked === true && admitted === (expected !== null) && canonicalize(after) === canonicalize(expected) &&
+          failure === (expected === null ? 'replay_detected' : null);
+      }),
+    ),
+  },
+  {
+    method: 'gateDicomPhi',
+    tool: 'gate_dicom_phi',
+    api: 'dicom_phi_gate',
+    path: '/v1/clinical/dicom-phi',
+    kind: 'dicom_phi_gate',
+    schema: 'presencis-dicom-phi-v1',
+    label: 'DICOM PHI gate',
+    exactNumbers: true,
+    echoes: ['gate_id'],
+    bind: (payload) => expectWorkedOut('dicom_phi_gate', () => {
+      const input = decodeStrictBase64(payload.header_base64);
+      return { policy: { ...DICOM_POLICY_DEFAULTS, ...payload.policy }, input_sha256: sha256Hex(input), input_bytes: input.length };
+    }),
+  },
+  {
+    method: 'verifyTpmQuote',
+    tool: 'verify_tpm_quote',
+    api: 'tpm_quote_verify',
+    path: '/v1/attestation/tpm-quote',
+    kind: 'tpm_quote_verify',
+    schema: 'presencis-tpm-quote-v1',
+    label: 'TPM quote verification',
+    exactNumbers: true,
+    echoes: ['verify_id'],
+    bind: (payload) => firstRefusal(
+      expectWorkedOut('tpm_quote_verify', () => ({
+        attest_sha256: sha256Hex(bytesOfHex(payload.attest_hex)),
+        signature_checked: payload.signature !== undefined,
+        signature_algorithm: payload.signature?.algorithm ?? null,
+      })),
+      // The registers the quote selects are looked up among those sent. With all of them there, their digest is the SHA-256 of
+      // their values in the order of the selection. Without a signature there is nothing to verify.
+      expectHolds('tpm_quote_verify', 'registers', (receipt) => {
+        const selected = receipt.selected_pcr_indices;
+        const values = selected.map((index) => payload.pcr_values[String(index)]);
+        const missing = values.some((value) => value === undefined);
+        const composite = missing ? null : sha256Hex(joinBytes(values.map(bytesOfHex)));
+        const expected = payload.expected_pcr_indices;
+        return receipt.finding_codes.includes('missing_pcr_value') === missing &&
+          [null, composite].includes(receipt.expected_pcr_composite_sha256) &&
+          (payload.signature === undefined) === (receipt.signature_verified === null) &&
+          (receipt.pcr_selection_matched === null || (expected !== undefined && receipt.pcr_selection_matched === sameValues(selected, expected)));
+      }),
+    ),
+  },
+  {
+    method: 'gateFhirBundle',
+    tool: 'gate_fhir_bundle',
+    api: 'fhir_bundle_gate',
+    path: '/v1/clinical/fhir-bundle',
+    kind: 'fhir_bundle_gate',
+    schema: 'presencis-fhir-bundle-v1',
+    label: 'FHIR bundle gate',
+    exactNumbers: true,
+    echoes: ['gate_id'],
+    // The bundle is read from the text that was sent: its digest, its type, and how many resources of each type it holds. Each
+    // resource a DetectedIssue implicates is the entry at its position, of its type, named by the SHA-256 of its reference: the
+    // fullUrl, else [type]/[id], else entry[N].
+    bind: (payload) => firstRefusal(
+      expectWorkedOut('fhir_bundle_gate', () => {
+        const bundle = parseJsonStrict(payload.bundle_json);
+        const counts = Object.fromEntries(FHIR_RESOURCE_COUNTS.map((name) => [name, 0]));
+        for (const { resource } of bundle.entry) {
+          const type = resource.resourceType;
+          if (Object.hasOwn(counts, type) && type !== 'supporting' && type !== 'other') counts[type]++;
+          else if (FHIR_SUPPORTING.includes(type)) counts.supporting++;
+          else counts.other++;
+        }
+        return {
+          bundle_sha256: sha256Hex(payload.bundle_json),
+          bundle_type: FHIR_BUNDLE_TYPES.includes(bundle.type) ? bundle.type : null,
+          entry_count: bundle.entry.length,
+          resource_counts: counts,
+        };
+      }),
+      expectHolds('fhir_bundle_gate', 'implicated references', (receipt) => {
+        const { entry: entries } = parseJsonStrict(payload.bundle_json);
+        return receipt.detected_issues.every((issue) => issue.implicated.every(({ type, identifier, display }) => {
+          const entry = entries[Number(/^entry\[(\d+)\]$/.exec(display)[1])];
+          const id = entry.resource.id;
+          const reference = entry.fullUrl ?? (typeof id === 'string' ? `${type}/${id}` : display);
+          return entry.resource.resourceType === type && identifier.value === sha256Hex(reference);
+        }));
+      }),
+    ),
+  },
+  {
+    method: 'gradeSbomCra',
+    tool: 'grade_sbom_cra',
+    api: 'sbom_cra_rubric',
+    path: '/v1/supply-chain/sbom-cra',
+    kind: 'sbom_cra_rubric',
+    schema: 'presencis-sbom-cra-v1',
+    label: 'SBOM CRA grading',
+    exactNumbers: true,
+    echoes: ['audit_id', 'format'],
+    bind: (payload) => expectWorkedOut('sbom_cra_rubric', () => ({
+      policy: { ...SBOM_POLICY_DEFAULTS, ...payload.policy },
+      sbom_sha256: sha256Hex(payload.sbom_text),
+    })),
+  },
+  {
+    method: 'auditProofAxioms',
+    tool: 'audit_proof_axioms',
+    api: 'proof_axiom_audit',
+    path: '/v1/assurance/proof-audit',
+    kind: 'proof_axiom_audit',
+    schema: 'presencis-proof-audit-v1',
+    label: 'Proof axiom audit',
+    exactNumbers: true,
+    echoes: ['audit_id', 'profile'],
+    // A script is digested as text, and an axiom report in RFC 8785 form. A report has no lines, comments, or strings, one
+    // declaration per entry, and a non-standard axiom wherever one of them uses an axiom that is not allowed. A script is only
+    // scanned for its words and characters, so it counts no declaration.
+    bind: (payload) => {
+      const footprint = payload.profile === 'axiom_footprint_json';
+      const allowed = () => [...new Set(payload.allowed_axioms ?? PROOF_DEFAULT_AXIOMS)].sort();
+      return firstRefusal(
+        expectWorkedOut('proof_axiom_audit', () => ({
+          source_sha256: footprint ? documentHash(payload.footprint) : sha256Hex(payload.source_text),
+          allowed_axioms: allowed(),
+          require_kernel_footprint: payload.require_kernel_footprint ?? false,
+          audit_depth: footprint ? 'kernel_axiom_footprint' : 'lexical_hygiene_only',
+          ...(footprint ? {
+            line_count: 0, code_token_count: 0, comment_count: 0, string_count: 0,
+            declaration_count: payload.footprint.declarations.length,
+          } : { declaration_count: null }),
+        })),
+        expectHolds('proof_axiom_audit', 'non_standard_axiom', ({ finding_codes: codes }) => !footprint ||
+          codes.includes('non_standard_axiom') === payload.footprint.declarations.some(({ axioms }) => axioms.some((axiom) => !allowed().includes(axiom)))),
+      );
+    },
+  },
+  {
+    method: 'resolveControlEvidence',
+    tool: 'resolve_control_evidence',
+    api: 'control_evidence_resolve',
+    path: '/v1/governance/control-evidence',
+    kind: 'control_evidence_resolve',
+    schema: 'presencis-control-evidence-v1',
+    label: 'Control evidence resolution',
+    exactNumbers: true,
+    // Evidence is fresh while its age at evaluated_at is within the limit, both ends included. The frameworks are reported in the
+    // order they were asked for.
+    bind: (payload) => firstRefusal(
+      expectWorkedOut('control_evidence_resolve', () => {
+        const days = payload.max_evidence_age_days ?? DEFAULT_EVIDENCE_AGE_DAYS;
+        const evaluated = instantMs(payload.evaluated_at);
+        const expired = payload.submitted_evidence.filter((item) => evaluated - instantMs(item.collected_at) > days * DAY_MS)
+          .map((item) => item.evidence_id).sort(byCodePoint);
+        return {
+          evaluated_at: isoOf(payload.evaluated_at),
+          max_evidence_age_days: days,
+          include_cross_framework_reuse: payload.include_cross_framework_reuse ?? true,
+          evidence_count: payload.submitted_evidence.length,
+          fresh_evidence_count: payload.submitted_evidence.length - expired.length,
+          expired_evidence_count: expired.length,
+          expired_evidence_ids: expired.slice(0, MAX_REPORTED_EXPIRED),
+        };
+      }),
+      expectHolds('control_evidence_resolve', 'frameworks', ({ frameworks }) =>
+        sameValues(frameworks.map((framework) => framework.framework_id), payload.frameworks)),
+    ),
+  },
+  {
+    method: 'screenProcurementAwards',
+    tool: 'screen_procurement_awards',
+    api: 'procurement_screen_stateless',
+    path: '/v1/finance/procurement-screen',
+    kind: 'procurement_screen_stateless',
+    schema: 'presencis-procurement-screen-v1',
+    label: 'Procurement screen',
+    exactNumbers: true,
+    echoes: ['screen_id', 'currency'],
+    bind: (payload) => expectWorkedOut('procurement_screen_stateless', () => procurementOf(payload)),
+  },
+  {
+    method: 'monitorOptimalityDrift',
+    tool: 'monitor_optimality_drift',
+    api: 'optimality_drift_monitor',
+    path: '/v1/compute/optimality-drift',
+    kind: 'optimality_drift_monitor',
+    schema: 'presencis-optimality-drift-v1',
+    label: 'Optimality drift monitor',
+    exactNumbers: true,
+    echoes: ['monitor_id', 'mode'],
+    bind: (payload) => expectWorkedOut('optimality_drift_monitor', () => ({
+      cusum: payload.mode === 'lp_optimality' ? null : cusumOf(payload.cusum),
+      lp: payload.mode === 'cusum_drift' ? null : lpOf(payload.lp),
+    })),
+  },
+  {
+    method: 'reconcileShadowAi',
+    tool: 'reconcile_shadow_ai',
+    api: 'shadow_reconcile_diff',
+    path: '/v1/governance/shadow-reconcile',
+    kind: 'shadow_reconcile_diff',
+    schema: 'presencis-shadow-reconcile-v1',
+    label: 'Shadow AI reconciliation',
+    exactNumbers: true,
+    echoes: ['reconciliation_id'],
+    bind: (payload) => expectWorkedOut('shadow_reconcile_diff', () => shadowOf(payload)),
+  },
+  {
+    method: 'assembleBoardPack',
+    tool: 'assemble_board_pack',
+    api: 'board_assurance_pack',
+    path: '/v1/governance/board-assurance',
+    kind: 'board_assurance_pack',
+    schema: 'presencis-board-assurance-v1',
+    label: 'Board assurance pack',
+    exactNumbers: true,
+    echoes: ['organisation_id', 'period', 'audience_tier'],
+    bind: (payload) => expectWorkedOut('board_assurance_pack', () => boardOf(payload)),
+  },
 ].map((operation) => Object.freeze({
   ...NO_INTEGER_POLICY,
   echoes: [],
@@ -1816,6 +2532,160 @@ export const LIVE_APIS = Object.freeze([
     docs_url: 'https://presencis.dev/apis/policy-replay/',
     mcp_tools: ['replay_policy'],
   },
+  {
+    slug: 'wasm_bounds_gate',
+    name: 'WebAssembly Structure & Memory Bounds Gate API',
+    domain: 'Runtime Safety & Guardrails',
+    note: 'Decode a module of up to 128 KiB from its own bytes, section by section and instruction by instruction, check every index and every fixed load and store offset against the declared memory, and name each finding. Static audit only: the module is not executed, operand types are not checked, and a run-time address is not known.',
+    tier: 'public_sandbox_or_key',
+    operations: ['POST /v1/security/wasm-bounds'],
+    limit: '512 KiB JSON body · <= 128 KiB module · <= 256 functions under policy · 3 Compute Credits',
+    docs_url: 'https://presencis.dev/apis/wasm-bounds-gate/',
+    mcp_tools: ['audit_wasm_bounds'],
+  },
+  {
+    slug: 'command_grammar_guard',
+    name: 'Command Grammar & Ambiguity Guard API',
+    domain: 'Runtime Safety & Guardrails',
+    note: 'Type every word of a command against a built-in clinical, industrial, or shell lexicon or your own, work out every reading with an exact Lambek chart, and refuse unknown words, left-over words, and a phrase that attaches in two ways. Checks grammar only: no dose, asset, or physical state is looked at, and nothing is executed.',
+    tier: 'public_sandbox_or_key',
+    operations: ['POST /v1/safety/command-grammar'],
+    limit: '512 KiB JSON body · <= 32 tokens · <= 64 lexicon words · 2 Compute Credits',
+    docs_url: 'https://presencis.dev/apis/command-grammar-guard/',
+    mcp_tools: ['check_command_grammar'],
+  },
+  {
+    slug: 'model_header_audit',
+    name: 'SafeTensors & GGUF Header Layout Audit API',
+    domain: 'Evidence & Supply Chain',
+    note: 'Parse the raw SafeTensors or GGUF v3 header of a file of up to 10 TB, work out the size of every tensor again from its type and shape, and account for every byte the file is said to have. Reads up to 128 KiB of header and layout only: no weight value is inspected and nothing is said about how the model behaves.',
+    tier: 'public_sandbox_or_key',
+    operations: ['POST /v1/security/model-header'],
+    limit: '512 KiB JSON body · <= 128 KiB header · <= 4096 tensors · 3 Compute Credits',
+    docs_url: 'https://presencis.dev/apis/model-header-audit/',
+    mcp_tools: ['audit_model_header'],
+  },
+  {
+    slug: 'wire_protocol_guard',
+    name: 'Industrial & Hospital Wire Protocol Guard API',
+    domain: 'Vertical & Migration',
+    note: 'Read one Modbus TCP, HL7 v2 MLLP, or self-described frame to its last byte, translate mapped registers to OPC UA encoding, and hold it to a 64-slot replay window. Patient text is reported by length and SHA-256 only. The frame is not authenticated and nothing is sent to a device or a hospital system.',
+    tier: 'public_sandbox_or_key',
+    operations: ['POST /v1/industrial/wire-protocol'],
+    limit: '512 KiB JSON body · <= 4 KiB frame · 64-slot replay window · 3 Compute Credits',
+    docs_url: 'https://presencis.dev/apis/wire-protocol-guard/',
+    mcp_tools: ['guard_wire_frame'],
+  },
+  {
+    slug: 'dicom_phi_gate',
+    name: 'DICOM Confidentiality Tag Gate API',
+    domain: 'Privacy & Data Federation',
+    note: 'Walk every element of an Explicit VR Little Endian file or header of up to 128 KiB, nested sequences included, against a published list of identifying DICOM PS3.15 tags, person names, and private tags. No tag value is ever repeated. Not a complete de-identification: dates, unique identifiers, and text burned into the pixels are not looked at.',
+    tier: 'public_sandbox_or_key',
+    operations: ['POST /v1/clinical/dicom-phi'],
+    limit: '512 KiB JSON body · 132 B-128 KiB file or header · <= 4096 elements · 3 Compute Credits',
+    docs_url: 'https://presencis.dev/apis/dicom-phi-gate/',
+    mcp_tools: ['gate_dicom_phi'],
+  },
+  {
+    slug: 'tpm_quote_verify',
+    name: 'TPM 2.0 Quote & PCR Verification API',
+    domain: 'Identity & PQC Custody',
+    note: 'Decode a raw TPMS_ATTEST structure to its last byte, compare its nonce, hash the reported SHA-256 registers again into the composite digest, and check an Ed25519 or ECDSA P-256 signature where one is sent. The key and the register values are taken as you state them, and no certificate chain is checked.',
+    tier: 'public_sandbox_or_key',
+    operations: ['POST /v1/attestation/tpm-quote'],
+    limit: '512 KiB JSON body · 32 B-2 KiB quote · <= 24 registers · 3 Compute Credits',
+    docs_url: 'https://presencis.dev/apis/tpm-quote-verify/',
+    mcp_tools: ['verify_tpm_quote'],
+  },
+  {
+    slug: 'fhir_bundle_gate',
+    name: 'FHIR R4 Bundle Integrity & Allergy Conflict Gate API',
+    domain: 'Healthcare, Pharma & Health Data Access',
+    note: 'Read a FHIR R4 bundle of up to 512 entries, check that it speaks of one patient, resolve the patient, encounter and medication references of the resources it interprets, check the system and code of each coding of the one coded member that says what each of them is (allergy clinicalStatus and verificationStatus are read for their code only, and an Observation quantity with a code is checked for the UCUM system), and screen each MedicationStatement that is active, intended or on-hold and each MedicationRequest that is active, on-hold or draft against each AllergyIntolerance whose clinicalStatus is not inactive or resolved and whose verificationStatus is not refuted or entered-in-error, with a DetectedIssue for every conflict. Patient fields are named by path and never repeated, and a medicine or allergen the published table does not name is reported as unmapped, never as safe. NHS clinical-safety-aligned design (DCB0129/0160); decision-support evidence — does not replace licensed clinical judgement or constitute a CSO-approved clinical safety case.',
+    tier: 'public_sandbox_or_key',
+    operations: ['POST /v1/clinical/fhir-bundle'],
+    limit: '512 KiB JSON body · <= 384 Ki characters · 1-512 entries · 3 Compute Credits',
+    docs_url: 'https://presencis.dev/apis/fhir-bundle-gate/',
+    mcp_tools: ['gate_fhir_bundle'],
+  },
+  {
+    slug: 'sbom_cra_rubric',
+    name: 'SBOM Cyber Resilience Act Baseline Rubric API',
+    domain: 'Evidence & Supply Chain',
+    note: 'Read a CycloneDX 1.4 to 1.6 JSON, SPDX 2.2 or 2.3 tag-value, or SPDX RDF/XML document of up to 384 Ki characters by cursor, with no entity expanded and no DOCTYPE accepted, and grade five baseline checks with coverage in basis points. Component names are never repeated. A grading of the document only: the components are not scanned and no vulnerability database is consulted.',
+    tier: 'public_sandbox_or_key',
+    operations: ['POST /v1/supply-chain/sbom-cra'],
+    limit: '512 KiB JSON body · <= 384 Ki characters · <= 4096 components · 3 Compute Credits',
+    docs_url: 'https://presencis.dev/apis/sbom-cra-rubric/',
+    mcp_tools: ['grade_sbom_cra'],
+  },
+  {
+    slug: 'proof_axiom_audit',
+    name: 'Proof Script Trust Hole & Axiom Audit API',
+    domain: 'Evidence & Supply Chain',
+    note: 'Check the axiom footprint a proof kernel exports against the axioms you allow, or scan a dependent-type script, a Coq script, or an Isabelle theory of up to 256 Ki characters lexically, as its own lexer reads it, for open-goal, escape-hatch and axiom keywords and spoofed characters. A script scan is lexical hygiene only: no proof is checked, no name is resolved and no tactic is run, so only the kernel footprint shows which axioms a proof depends on.',
+    tier: 'public_sandbox_or_key',
+    operations: ['POST /v1/assurance/proof-audit'],
+    limit: '512 KiB JSON body · <= 256 Ki characters · <= 1024 footprint declarations · 3 Compute Credits',
+    docs_url: 'https://presencis.dev/apis/proof-axiom-audit/',
+    mcp_tools: ['audit_proof_axioms'],
+  },
+  {
+    slug: 'control_evidence_resolve',
+    name: 'Cross-Framework Control Evidence Resolver API',
+    domain: 'Governance & Regulatory',
+    note: 'Resolve up to 256 evidence items against up to 10 of the 51 frameworks and 2,243 controls of a pinned catalog, by evidence kind, by governance form, and by one cross-framework link that is never chained, with coverage in basis points. Readiness only: the evidence is taken as described and never opened, and no certification is given.',
+    tier: 'public_sandbox_or_key',
+    operations: ['POST /v1/governance/control-evidence'],
+    limit: '512 KiB JSON body · <= 10 frameworks · <= 256 evidence items · 3 Compute Credits',
+    docs_url: 'https://presencis.dev/apis/control-evidence-resolve/',
+    mcp_tools: ['resolve_control_evidence'],
+  },
+  {
+    slug: 'procurement_screen_stateless',
+    name: 'Award Integrity & Concentration Screen API',
+    domain: 'Governance & Regulatory',
+    note: 'Screen 10 to 512 award records for leading-digit conformity, HHI concentration, threshold splitting, award streaks, re-competition, connected suppliers, and repeated invoices, all in exact integers, with each supplier named only by SHA-256. A screen and not a finding: every signal can have an innocent explanation, and the records are taken as submitted.',
+    tier: 'public_sandbox_or_key',
+    operations: ['POST /v1/finance/procurement-screen'],
+    limit: '512 KiB JSON body · 10-512 records · <= 64 vendors · 3 Compute Credits',
+    docs_url: 'https://presencis.dev/apis/procurement-screen-stateless/',
+    mcp_tools: ['screen_procurement_awards'],
+  },
+  {
+    slug: 'optimality_drift_monitor',
+    name: 'Exact Drift Monitor & LP Optimality Certificate API',
+    domain: 'Estate & Compute Monitoring',
+    note: 'Run a two-sided CUSUM with an optional intrusion threshold over up to 256 reported residuals, or check a primal and dual certificate for a linear program of up to 32 variables and 32 constraints, or both, in arbitrary-precision integers. Checks what you submit: no program is solved and no system is observed.',
+    tier: 'public_sandbox_or_key',
+    operations: ['POST /v1/compute/optimality-drift'],
+    limit: '512 KiB JSON body · <= 256 observations · <= 32 variables and 32 constraints · 3 Compute Credits',
+    docs_url: 'https://presencis.dev/apis/optimality-drift-monitor/',
+    mcp_tools: ['monitor_optimality_drift'],
+  },
+  {
+    slug: 'shadow_reconcile_diff',
+    name: 'Shadow AI Declaration & Traffic Reconciliation API',
+    domain: 'Governance & Regulatory',
+    note: 'Reconcile up to 128 declared systems with up to 512 observed events by provider and endpoint host, count requests exactly with shares in basis points, and count actors by SHA-256 without naming them. As complete as the telemetry you submit: traffic that was never captured cannot appear.',
+    tier: 'public_sandbox_or_key',
+    operations: ['POST /v1/governance/shadow-reconcile'],
+    limit: '512 KiB JSON body · <= 128 systems · 1-512 events · 3 Compute Credits',
+    docs_url: 'https://presencis.dev/apis/shadow-reconcile-diff/',
+    mcp_tools: ['reconcile_shadow_ai'],
+  },
+  {
+    slug: 'board_assurance_pack',
+    name: 'Board Assurance Evidence Pack API',
+    domain: 'Governance & Regulatory',
+    note: 'Assemble a sealed or provisional pack for one calendar month from up to 64 clause observations, fleet coverage, and negative-space declarations, with a commitment to the declarations that is the same for every audience. An evidence artifact, not a certification: absence of detection within an unassessed scope is not evidence of absence.',
+    tier: 'public_sandbox_or_key',
+    operations: ['POST /v1/governance/board-assurance'],
+    limit: '512 KiB JSON body · 1-64 clauses · <= 64 declarations · 3 Compute Credits',
+    docs_url: 'https://presencis.dev/apis/board-assurance-pack/',
+    mcp_tools: ['assemble_board_pack'],
+  },
 ]);
 // Every API scope a key can carry, and the subset an evaluation key can call, in the order the API lists them.
 export const ALL_APIS = Object.freeze(LIVE_APIS.map((api) => api.slug));
@@ -1827,9 +2697,12 @@ export function resolveApiBase(rawBase = process.env.PRESENCIS_API_BASE, default
   if (rawBase === undefined || rawBase === null || String(rawBase).trim() === '') {
     return defaultOrigin;
   }
+  const trimmed = String(rawBase).trim();
+  // Only an absolute http(s) URL with its two slashes. WHATWG parsing would read https:api.presencis.dev as https://api.presencis.dev.
+  if (!/^https?:\/\//i.test(trimmed)) throw new Error('Invalid PRESENCIS_API_BASE URL.');
   let parsed;
   try {
-    parsed = new URL(String(rawBase).trim());
+    parsed = new URL(trimmed);
   } catch {
     throw new Error('Invalid PRESENCIS_API_BASE URL.');
   }
@@ -3589,6 +4462,76 @@ export class PresencisApiClient {
   // Speaks for the submitted events only. No rule is put into use.
   async replayPolicy(payload) {
     return this._compute('replayPolicy', payload);
+  }
+
+  // Static audit: the module is not executed, and an address known only at run time is not checked.
+  async auditWasmBounds(payload) {
+    return this._compute('auditWasmBounds', payload);
+  }
+
+  // Checks the words over the lexicon. Nothing is executed.
+  async checkCommandGrammar(payload) {
+    return this._compute('checkCommandGrammar', payload);
+  }
+
+  // Audits the header and the layout it declares against the stated file size. The weights are not read.
+  async auditModelHeader(payload) {
+    return this._compute('auditModelHeader', payload);
+  }
+
+  // The frame is not authenticated and nothing is sent to a device.
+  async guardWireFrame(payload) {
+    return this._compute('guardWireFrame', payload);
+  }
+
+  // Walks the elements of the file or header. Pixel data is not inspected.
+  async gateDicomPhi(payload) {
+    return this._compute('gateDicomPhi', payload);
+  }
+
+  // The register values, the nonce, and any key are those the caller states. No certificate is checked.
+  async verifyTpmQuote(payload) {
+    return this._compute('verifyTpmQuote', payload);
+  }
+
+  // Decision-support evidence: does not replace licensed clinical judgement.
+  async gateFhirBundle(payload) {
+    return this._compute('gateFhirBundle', payload);
+  }
+
+  // Grades the baseline checks of the document submitted. It is not a conformity assessment.
+  async gradeSbomCra(payload) {
+    return this._compute('gradeSbomCra', payload);
+  }
+
+  // Lexical audit: no script is elaborated, type checked, or run.
+  async auditProofAxioms(payload) {
+    return this._compute('auditProofAxioms', payload);
+  }
+
+  // Readiness only: the evidence is taken as described, and no control is audited.
+  async resolveControlEvidence(payload) {
+    return this._compute('resolveControlEvidence', payload);
+  }
+
+  // A statistical screen of the submitted rows, not a finding of wrongdoing.
+  async screenProcurementAwards(payload) {
+    return this._compute('screenProcurementAwards', payload);
+  }
+
+  // Exact integer arithmetic on the reported figures only.
+  async monitorOptimalityDrift(payload) {
+    return this._compute('monitorOptimalityDrift', payload);
+  }
+
+  // Exactly as complete as the telemetry submitted.
+  async reconcileShadowAi(payload) {
+    return this._compute('reconcileShadowAi', payload);
+  }
+
+  // An evidence artifact for the stated coverage, never a certification.
+  async assembleBoardPack(payload) {
+    return this._compute('assembleBoardPack', payload);
   }
 }
 

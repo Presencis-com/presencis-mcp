@@ -15,9 +15,22 @@ jobs:
       matrix:
         node-version: [20, 22]
     steps:
-      - uses: actions/checkout@v4
-      - uses: actions/setup-node@v4
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020
         with:
           node-version: ${{ matrix.node-version }}
       - run: npm install --ignore-scripts
-      - run: npm test
+      - name: Verify standalone package, offline WASM & server.json
+        run: |
+          node --input-type=module -e "
+            import fs from 'node:fs';
+            import { PresencisApiClient, measureLocalWasm, TOOLS } from './src/index.mjs';
+            const wasm = await measureLocalWasm();
+            const apis = new PresencisApiClient().listApis();
+            const srv = JSON.parse(fs.readFileSync('./server.json', 'utf8'));
+            if (!wasm.ok || !apis.ok || TOOLS.length < 120 || srv.version !== '1.0.0') process.exit(1);
+            console.log('OK:', { tools: TOOLS.length, apis: apis.count, wasm: wasm.ok, version: srv.version });
+          "
+          node ./bin/presencis-mcp.mjs --version

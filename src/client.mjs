@@ -1,6 +1,21 @@
 // Hardened HTTPS client for api.presencis.dev with automatic offline Ed25519 + ML-DSA-65
 // WebAssembly receipt verification and strict anti-SSRF / credential-isolation invariants.
 
+import { types } from 'node:util';
+
+import { assertAgentNamespace, compileAgentCatalog, SUITES } from './agent-catalog.mjs';
+import { CreditBudget, budgetStateSnapshot, isCreditBudget, observeCredits, reserveCredits, settleCredits } from './credit-budget.mjs';
+import {
+  bindSubmission, createSubmissionState, hasIdempotencyRouteConflict,
+  submissionFingerprint, validateIdempotencyKey,
+} from './submission.mjs';
+import { loadPipelineTrust, PIPELINE_LIMIT, PIPELINE_PATH, preparePipelineRequest, verifyPipelineResponse } from './pipeline.mjs';
+import { CORE_FLAGS } from './domains/core-identities.mjs';
+
+export { CreditBudget } from './credit-budget.mjs';
+
+import { DOMAIN_CATALOG, DOMAIN_COMPUTE_OPERATIONS, DOMAIN_LEDGERS, DOMAIN_LEDGER_WRITES, DOMAIN_OPERATIONS, MCP_PLUGINS } from './domains/index.mjs';
+import { assertClientMethod, immutableJson } from './domains/registry.mjs';
 import { COMPUTE_DOCUMENT_SCHEMAS } from './compute-schemas.mjs';
 import {
   BENFORD_EXPECTED_PU,
@@ -14,6 +29,9 @@ import {
   PROCUREMENT_SIGNALS,
   SHADOW_ADVISORIES,
   SHADOW_FINDINGS,
+  SNOMED_HONESTY_BOUNDARY,
+  SNOMED_IS_A_TYPE_ID,
+  SNOMED_SCHEMA,
   STRONG_SIGNALS,
   VALIDATED_CLAUSE_STATES,
   WASM_SHA256,
@@ -21,10 +39,14 @@ import {
   compareTime,
   computeProvenanceLeafHash,
   decodeStrictBase64,
+  domainSchemaRefusal,
   isCount,
   isExactNonNegSafeIntegerToken,
   isLowerHex,
   isPlainObject,
+  isSnomedDate,
+  isSnomedIdentifier,
+  isSnomedSctid,
   leavesTenant,
   measureLocalWasm,
   parseJsonStrict,
@@ -34,6 +56,7 @@ import {
   validateKeysDocument,
   verifyApiReceipt,
   verifyApiTape,
+  foreignLedgerIdField,
   verifyProvenanceProofReceipt,
   verifyReceiptArtifacts,
   verifyRfc6962AuditPath,
@@ -62,7 +85,8 @@ function ledgerReceiptError(receipt, { kind, idField, expectedId }) {
 
 // What an unsigned API refusal passes on: the error text and its details, which every route of the API sends as a string
 // and a list of strings. Nothing vouches for the rest of the body, so none of it is repeated, whatever it holds.
-function unsignedApiError({ http_status, data }) {
+function unsignedApiError({ http_status, data }, submission) {
+  if (submission?.idempotencyKey !== undefined) data = null;
   const { error, details } = isPlainObject(data) ? data : {};
   const isText = (value) => typeof value === 'string' && value.trim() !== '';
   const validDetails = isText(details) || (Array.isArray(details) && details.every((item) => typeof item === 'string'));
@@ -875,14 +899,295 @@ const NO_INTEGER_POLICY = Object.freeze({
   exactNumbers: false,
 });
 
-// The forty-six stateless compute endpoints, one row each. The client methods, the MCP exact-integer guard, and the CLI
-// commands all read this table, so none of them can disagree about a path, a receipt kind, or an integer policy.
-// echoes: required request members the receipt repeats. optionalEchoes: members it repeats when the request sent them,
-// and otherwise fills with the API's own default. bind: optional extra check, built from the request before it is sent.
-// artifactRequested: whether the request asks for the optional artifact that the receipt must then announce.
-// monetary: every *_minor_units member must be an exact non-negative safe integer. openObjects: objects whose member names the
-// caller chooses, so that a name in one, or deeper inside it, is no reason to refuse a value that is not a number.
-// exactNumbers: every number in the document, whatever its name, must be an exact safe integer of either sign.
+// Recompute the result from the submitted snapshot for both live and saved receipt binding.
+const MAX_SNOMED_CONCEPTS = 4096;
+const MAX_PARENTS_PER_CONCEPT = 64;
+const MAX_SNOMED_EDGES = 16_384;
+const MAX_RF2_TEXT_CHARS = 393_216;
+const MAX_RF2_RELATIONSHIP_ROWS = 16_384;
+const RF2_CONCEPTS_HEADER = 'id\teffectiveTime\tactive\tmoduleId\tdefinitionStatusId';
+const RF2_RELATIONSHIPS_HEADER = 'id\teffectiveTime\tactive\tmoduleId\tsourceId\tdestinationId\trelationshipGroup\ttypeId\tcharacteristicTypeId\tmodifierId';
+const GROUP_RE = /^(?:0|[1-9][0-9]{0,5})$/;
+const INVALID_TSV_RE = /[^\x09\x0a\x0d\x20-\x7e]|\r(?!\n)/;
+
+function refuseSnomedInput() {
+  throw new Error('Invalid SNOMED subsumption request.');
+}
+
+function checkSnomedRecord(value, required, optional = []) {
+  if (!isPlainObject(value) || required.some((field) => !Object.hasOwn(value, field)) ||
+      Object.keys(value).some((field) => !required.includes(field) && !optional.includes(field))) refuseSnomedInput();
+}
+
+function snomedList(value, min, max) {
+  if (!Array.isArray(value) || value.length < min || value.length > max) refuseSnomedInput();
+  return value;
+}
+
+function emptySnapshot() {
+  return {
+    concepts: new Map(), parents: new Map(), edgeCount: 0, effective_time: null, characteristic_type_id: null,
+    inactive_relationships_ignored: 0, non_is_a_relationships_ignored: 0, filtered_characteristic_relationships_ignored: 0,
+    rf2Findings: [],
+  };
+}
+
+function addConcept(snapshot, id, active) {
+  if (snapshot.concepts.has(id)) refuseSnomedInput();
+  snapshot.concepts.set(id, active);
+}
+
+function addEdge(snapshot, source, destination) {
+  const parents = snapshot.parents.get(source) ?? [];
+  if (parents.length === MAX_PARENTS_PER_CONCEPT || snapshot.edgeCount === MAX_SNOMED_EDGES) {
+    refuseSnomedInput();
+  }
+  if (parents.length === 0) snapshot.parents.set(source, parents);
+  parents.push(destination);
+  snapshot.edgeCount++;
+}
+
+function graphSnapshot(graph) {
+  checkSnomedRecord(graph, ['concepts'], ['effective_time']);
+  if (graph.effective_time !== undefined && !isSnomedDate(graph.effective_time)) refuseSnomedInput();
+  const snapshot = emptySnapshot();
+  snapshot.effective_time = graph.effective_time ?? null;
+  for (const concept of snomedList(graph.concepts, 1, MAX_SNOMED_CONCEPTS)) {
+    checkSnomedRecord(concept, ['concept_id', 'active'], ['parents']);
+    if (!isSnomedSctid(concept.concept_id)) refuseSnomedInput();
+    if (typeof concept.active !== 'boolean') refuseSnomedInput();
+    addConcept(snapshot, concept.concept_id, concept.active);
+    if (concept.parents === undefined) continue;
+    for (const parent of snomedList(concept.parents, 0, MAX_PARENTS_PER_CONCEPT)) {
+      if (!isSnomedSctid(parent)) refuseSnomedInput();
+      addEdge(snapshot, concept.concept_id, parent);
+    }
+  }
+  return snapshot;
+}
+
+function* rf2Rows(text, header, columns, minRows, maxRows) {
+  if (typeof text !== 'string' || text.length < 1 || text.length > MAX_RF2_TEXT_CHARS || INVALID_TSV_RE.test(text)) {
+    refuseSnomedInput();
+  }
+  const lines = text.split(/\r?\n/);
+  if (lines.at(-1) === '') lines.pop();
+  if (lines[0] !== header || lines.length - 1 < minRows || lines.length - 1 > maxRows) {
+    refuseSnomedInput();
+  }
+  for (let i = 1; i < lines.length; i++) {
+    const row = lines[i].split('\t');
+    if (row.length !== columns) refuseSnomedInput();
+    yield row;
+  }
+}
+
+function rf2RowDate(snapshot, date, active) {
+  if (!isSnomedDate(date)) refuseSnomedInput();
+  if (active !== '0' && active !== '1') refuseSnomedInput();
+  if (snapshot.effective_time === null || date > snapshot.effective_time) snapshot.effective_time = date;
+}
+
+function rf2Snapshot(rf2) {
+  checkSnomedRecord(rf2, ['concepts_tsv', 'relationships_tsv'], ['characteristic_type_id']);
+  if (rf2.characteristic_type_id !== undefined && !isSnomedSctid(rf2.characteristic_type_id)) refuseSnomedInput();
+  const filter = rf2.characteristic_type_id ?? null;
+  const snapshot = emptySnapshot();
+  for (const [id, date, active, moduleId, definitionStatusId] of rf2Rows(
+    rf2.concepts_tsv, RF2_CONCEPTS_HEADER, 5, 1, MAX_SNOMED_CONCEPTS,
+  )) {
+    if (!isSnomedSctid(id)) refuseSnomedInput();
+    if (!isSnomedSctid(moduleId)) refuseSnomedInput();
+    if (!isSnomedSctid(definitionStatusId)) refuseSnomedInput();
+    rf2RowDate(snapshot, date, active);
+    addConcept(snapshot, id, active === '1');
+  }
+
+  const relationshipIds = new Set();
+  const characteristics = new Set();
+  let invalidGroup = false;
+  for (const [id, date, active, moduleId, sourceId, destinationId, group, typeId, characteristicId, modifierId] of rf2Rows(
+    rf2.relationships_tsv, RF2_RELATIONSHIPS_HEADER, 10, 0, MAX_RF2_RELATIONSHIP_ROWS,
+  )) {
+    if (!isSnomedSctid(id, ['02', '12'])) refuseSnomedInput();
+    if (relationshipIds.has(id)) refuseSnomedInput();
+    relationshipIds.add(id);
+    rf2RowDate(snapshot, date, active);
+    if (![moduleId, sourceId, destinationId, typeId, characteristicId, modifierId].every((value) => isSnomedSctid(value))) {
+      refuseSnomedInput();
+    }
+    if (!GROUP_RE.test(group)) refuseSnomedInput();
+
+    if (active === '0') {
+      snapshot.inactive_relationships_ignored++;
+    } else if (typeId !== SNOMED_IS_A_TYPE_ID) {
+      snapshot.non_is_a_relationships_ignored++;
+    } else {
+      if (group !== '0') invalidGroup = true;
+      if (filter !== null && characteristicId !== filter) {
+        snapshot.filtered_characteristic_relationships_ignored++;
+      } else {
+        if (filter === null) characteristics.add(characteristicId);
+        if (group === '0') addEdge(snapshot, sourceId, destinationId);
+      }
+    }
+  }
+  if (invalidGroup) snapshot.rf2Findings.push('invalid_is_a_relationship_group');
+  if (characteristics.size > 1) snapshot.rf2Findings.push('mixed_characteristic_types');
+  snapshot.characteristic_type_id = filter ?? (characteristics.size === 1 ? characteristics.values().next().value : null);
+  return snapshot;
+}
+
+function edgeFindings(concepts, tuples) {
+  let selfLoop = false, duplicateParent = false, unknownParent = false, inactiveParent = false;
+  for (const [source, active, parents] of tuples) {
+    for (let i = 0; i < parents.length; i++) {
+      const parent = parents[i];
+      if (source === parent) selfLoop = true;
+      if (parent === parents[i - 1]) duplicateParent = true;
+      const parentActive = concepts.get(parent);
+      if (active === null || parentActive === undefined) unknownParent = true;
+      if (active === true && parentActive === false) inactiveParent = true;
+    }
+  }
+  const findings = [];
+  if (selfLoop) findings.push('self_loop');
+  if (duplicateParent) findings.push('duplicate_parent');
+  if (unknownParent) findings.push('unknown_parent');
+  if (inactiveParent) findings.push('active_concept_inactive_parent');
+  return findings;
+}
+
+function firstCycle(tuples, parents) {
+  // Unseen nodes have no entry. A live stack index marks grey, and -1 marks finished.
+  const visit = new Map();
+  const stack = [];
+  for (const [root] of tuples) {
+    if (visit.has(root)) continue;
+    visit.set(root, 0);
+    stack.push({ code: root, next: 0 });
+    while (stack.length !== 0) {
+      const frame = stack.at(-1);
+      const parent = parents.get(frame.code)?.[frame.next];
+      if (parent === undefined) {
+        visit.set(frame.code, -1);
+        stack.pop();
+        continue;
+      }
+      frame.next++;
+      const index = visit.get(parent);
+      if (index === -1) continue;
+      if (index !== undefined) return [...stack.slice(index).map(({ code }) => code), parent];
+      visit.set(parent, stack.length);
+      stack.push({ code: parent, next: 0 });
+    }
+  }
+  return [];
+}
+
+function shortestWitness({ concepts, parents }, start, target) {
+  const queue = [start];
+  const predecessor = new Map([[start, null]]);
+  for (let i = 0; i < queue.length; i++) {
+    const source = queue[i];
+    if (source === target) {
+      const path = [];
+      for (let code = target; code !== null; code = predecessor.get(code)) path.push(code);
+      return path.reverse();
+    }
+    for (const parent of parents.get(source) ?? []) {
+      if (concepts.get(parent) !== true || predecessor.has(parent)) continue;
+      predecessor.set(parent, source);
+      queue.push(parent);
+    }
+  }
+  return [];
+}
+
+function evaluateSnomedSubsumption(snapshot, tuples, conceptId, targetId, digestMatched) {
+  if (digestMatched === false) {
+    return { verdict: 'refuse_snapshot_digest_mismatch', finding_codes: ['snapshot_digest_mismatch'] };
+  }
+  if (snapshot.rf2Findings.length !== 0) {
+    return { verdict: 'refuse_invalid_hierarchy', finding_codes: snapshot.rf2Findings };
+  }
+  const { concepts, parents } = snapshot;
+  const finding_codes = edgeFindings(concepts, tuples);
+  if (finding_codes.length !== 0) return { verdict: 'refuse_invalid_hierarchy', finding_codes };
+  const cycle_path = firstCycle(tuples, parents);
+  if (cycle_path.length !== 0) {
+    return { verdict: 'refuse_invalid_hierarchy', finding_codes: ['cycle_detected'], cycle_path };
+  }
+  if (!concepts.has(conceptId)) finding_codes.push('concept_not_in_snapshot');
+  if (!concepts.has(targetId)) finding_codes.push('target_root_not_in_snapshot');
+  if (finding_codes.length !== 0) return { verdict: 'refuse_unmapped_concept', finding_codes };
+  if (!concepts.get(conceptId)) finding_codes.push('concept_inactive');
+  if (!concepts.get(targetId)) finding_codes.push('target_root_inactive');
+  if (finding_codes.length !== 0) return { verdict: 'refuse_inactive_concept', finding_codes };
+
+  const witness_path = shortestWitness(snapshot, conceptId, targetId);
+  const subsumes = witness_path.length !== 0;
+  return {
+    verdict: subsumes ? 'subsumed' : 'not_subsumed', finding_codes, subsumes, witness_path,
+    hop_count: subsumes ? witness_path.length - 1 : null,
+  };
+}
+
+function snomedSubsumptionOf(doc) {
+  checkSnomedRecord(doc, ['query_id', 'edition_id', 'concept_id', 'target_root_id'],
+    ['concept_graph', 'rf2_snapshot', 'licence_ref', 'expected_snapshot_sha256']);
+  const { query_id, edition_id, concept_id, target_root_id, concept_graph, rf2_snapshot, licence_ref, expected_snapshot_sha256 } = doc;
+  if (!isSnomedIdentifier(query_id) || !isSnomedIdentifier(edition_id) ||
+      !isSnomedSctid(concept_id) || !isSnomedSctid(target_root_id)) refuseSnomedInput();
+  if (licence_ref !== undefined && (typeof licence_ref !== 'string' || [...licence_ref].length > 128 ||
+      /[\u0000-\u001f\u007f]/.test(licence_ref) || !/\S/.test(licence_ref))) refuseSnomedInput();
+  if (expected_snapshot_sha256 !== undefined && !isLowerHex(expected_snapshot_sha256, 64)) refuseSnomedInput();
+  if ((concept_graph === undefined) === (rf2_snapshot === undefined)) {
+    refuseSnomedInput();
+  }
+  const graphMode = concept_graph !== undefined;
+  const snapshot = graphMode ? graphSnapshot(concept_graph) : rf2Snapshot(rf2_snapshot);
+  const { concepts, parents, effective_time, characteristic_type_id } = snapshot;
+
+  // Commit all extracted edges, including those whose source has no concept row.
+  const ids = [...new Set([...concepts.keys(), ...parents.keys()])].sort();
+  const tuples = ids.map(id => [id, concepts.get(id) ?? null, parents.get(id)?.sort() ?? []]);
+  const snapshot_sha256 = sha256Hex('presencis-snomed-snapshot-v1\n' + canonicalize({
+    schema: 'snomed-snapshot-graph-v1', edition_id, effective_time, is_a_type_id: SNOMED_IS_A_TYPE_ID, concepts: tuples,
+  }));
+  const snapshot_digest_matched = expected_snapshot_sha256 === undefined ? null : expected_snapshot_sha256 === snapshot_sha256;
+  let activeCount = 0;
+  for (const active of concepts.values()) if (active) activeCount++;
+  return {
+    snapshot_sha256,
+    input_mode: graphMode ? 'concept_graph' : 'rf2_snapshot', effective_time,
+    licence_attestation_sha256: licence_ref === undefined ? null : sha256Hex(licence_ref),
+    is_a_type_id: SNOMED_IS_A_TYPE_ID,
+    characteristic_type_id,
+    expected_snapshot_sha256: expected_snapshot_sha256 ?? null,
+    snapshot_digest_matched,
+    rf2_concepts_sha256: graphMode ? null : sha256Hex(rf2_snapshot.concepts_tsv),
+    rf2_relationships_sha256: graphMode ? null : sha256Hex(rf2_snapshot.relationships_tsv),
+    concept_count: concepts.size,
+    active_concept_count: activeCount,
+    inactive_concept_count: concepts.size - activeCount,
+    is_a_edge_count: snapshot.edgeCount,
+    inactive_relationships_ignored: snapshot.inactive_relationships_ignored,
+    non_is_a_relationships_ignored: snapshot.non_is_a_relationships_ignored,
+    filtered_characteristic_relationships_ignored: snapshot.filtered_characteristic_relationships_ignored,
+    concept_active: concepts.get(concept_id) ?? null,
+    target_root_active: concepts.get(target_root_id) ?? null,
+    subsumes: null, witness_path: [], cycle_path: [], hop_count: null,
+    ...evaluateSnomedSubsumption(snapshot, tuples, concept_id, target_root_id, snapshot_digest_matched),
+    honesty_boundary: SNOMED_HONESTY_BOUNDARY,
+  };
+}
+
+// The stateless compute endpoints, one row each. The client methods, the MCP exact-integer guard, and the CLI commands
+// read this table for the path, receipt kind, and integer policy. echoes lists required request members the receipt repeats.
+// optionalEchoes lists members it repeats when sent. bind builds an extra check from the request and its canonical text.
+// artifactRequested records if the caller requested the optional artifact. monetary sets the policy for *_minor_units fields.
+// openObjects lists objects with caller-chosen member names. exactNumbers requires every number to be an exact safe integer.
 export const COMPUTE_OPERATIONS = Object.freeze([
   {
     method: 'scrubPii',
@@ -1877,7 +2182,23 @@ export const COMPUTE_OPERATIONS = Object.freeze([
     echoes: ['organisation_id', 'period', 'audience_tier'],
     bind: (payload) => expectWorkedOut('board_assurance_pack', () => boardOf(payload)),
   },
-].map((operation) => Object.freeze({
+  {
+    method: 'verifySnomedSubsumption',
+    tool: 'verify_snomed_subsumption',
+    api: 'snomed_subsumption',
+    path: '/v1/clinical/snomed-subsumption',
+    kind: 'snomed_subsumption',
+    schema: SNOMED_SCHEMA,
+    label: 'SNOMED CT subsumption verification',
+    exactNumbers: true,
+    echoes: ['query_id', 'edition_id', 'concept_id', 'target_root_id'],
+    bind: (_payload, body) => expectWorkedOut('snomed_subsumption', () => {
+      if (Buffer.byteLength(body, 'utf8') > MAX_STANDARD_BODY_BYTES) refuseSnomedInput();
+      return snomedSubsumptionOf(parseJsonStrict(body));
+    }),
+  },
+  ...DOMAIN_COMPUTE_OPERATIONS,
+].map((operation) => operation.lane ? operation : Object.freeze({
   ...NO_INTEGER_POLICY,
   echoes: [],
   optionalEchoes: [],
@@ -1887,6 +2208,7 @@ export const COMPUTE_OPERATIONS = Object.freeze([
   ...operation,
   command: operation.tool.replaceAll('_', '-'),
 })));
+export const CORE_COMPUTE_OPERATIONS = Object.freeze(COMPUTE_OPERATIONS.filter(op => !op.lane));
 const COMPUTE_BY_METHOD = new Map(COMPUTE_OPERATIONS.map((operation) => [operation.method, operation]));
 
 // Fixed text per operation: the offending value is never quoted back.
@@ -1919,9 +2241,9 @@ export function exactIntegerRefusal({
 // name of another, and is then an integer like the rest. field and parent follow the parser: neither survives a step into an
 // array, and open says whether the value stands inside an object of openObjects.
 function hasInexactInteger(value, policy, field = null, parent = null, open = false) {
-  if (policy.exactSignedIntOrBoolObjects.has(parent)) return typeof value !== 'boolean' && !Number.isSafeInteger(value);
   const isNamed = policy.exactIntFields.has(field) || (policy.monetary && Boolean(field?.endsWith('_minor_units')));
   if (policy.exactIntObjects.has(parent) || (isNamed && (typeof value === 'number' || !open))) return !isCount(value);
+  if (policy.exactSignedIntOrBoolObjects.has(parent)) return typeof value !== 'boolean' && !Number.isSafeInteger(value);
   const isExactObject = policy.exactIntObjects.has(field) || policy.exactSignedIntOrBoolObjects.has(field);
   if (isExactObject && !open && !isPlainObject(value)) return true;
   if (Array.isArray(value)) {
@@ -1975,27 +2297,103 @@ export const LEDGER_INTEGER_POLICIES = new Map([
   ['spatial_tax_calculate', { label: 'Tax calculation', monetary: true, exactIntFields: COMMERCE_EXACT_INT_FIELDS }],
   ['custody_open_ceremony', { label: 'Custody ceremony', exactIntFields: CUSTODY_EXACT_INT_FIELDS }],
 ].map(([tool, policy]) => [tool, Object.freeze({ ...NO_INTEGER_POLICY, ...policy })]));
-const INTEGER_POLICIES = new Map([...LEDGER_INTEGER_POLICIES, ...COMPUTE_OPERATIONS.map((operation) => [operation.tool, operation])]);
+const INTEGER_POLICIES = new Map([
+  ...LEDGER_INTEGER_POLICIES,
+  ...DOMAIN_LEDGER_WRITES.map(op => [op.tool, op]),
+  ...COMPUTE_OPERATIONS.map(op => [op.tool, op]),
+]);
 
 // Returns why a tool must not send this document, or null. A tool without an exact-integer policy sends whatever it is given.
 export function documentIntegerRefusal(tool, document) {
   const policy = INTEGER_POLICIES.get(tool);
   if (policy === undefined) return null;
-  const isInexact = policy.exactNumbers
-    ? hasInexactNumber(document) || hasMisplacedInteger(document, COMPUTE_DOCUMENT_SCHEMAS[tool])
-    : hasInexactInteger(document, policy);
-  return isInexact ? exactIntegerRefusal(policy) : null;
+  if (hasInexactInteger(document, policy)) return exactIntegerRefusal({ ...policy, exactNumbers: false });
+  if (policy.exactNumbers && (hasInexactNumber(document) ||
+      hasMisplacedInteger(document, policy.documentSchema ?? COMPUTE_DOCUMENT_SCHEMAS[tool]))) {
+    return exactIntegerRefusal(policy);
+  }
+  return null;
 }
 
-// Everything that the receipt of one compute operation is held to, read from the request. The live call and the check of a
-// saved receipt both use this, so neither accepts what the other refuses. Returns { error } for a request that would not be
-// sent, and otherwise its canonical text, whether it asks for the optional artifact, and refusalFor(receipt), which says why a
-// receipt does not answer it, or null.
-function requestBinding(operation, payload) {
-  const { kind, schema, label, echoes, optionalEchoes, bind, artifactRequested } = operation;
-  if (!isPlainObject(payload)) return { error: `${label} payload must be a JSON object.` };
+function snapshotLaneRequest(payload, maxBytes = MAX_STANDARD_BODY_BYTES) {
+  const stack = [];
+  const ancestors = new Set();
+  let remaining = maxBytes;
+  const invalid = () => { throw new TypeError('Invalid JSON request.'); };
+
+  function chargeScalar(value) {
+    if (typeof value === 'string' && value.length > remaining) invalid();
+    remaining -= Buffer.byteLength(JSON.stringify(value), 'utf8');
+    if (remaining < 0) invalid();
+  }
+
+  function copyValue(value) {
+    // Match parseJsonStrict's depth bound, with the root at depth zero.
+    if (stack.length > 128) invalid();
+    if (value === null || typeof value !== 'object') {
+      if (value !== null && typeof value !== 'string' && typeof value !== 'boolean' && !Number.isFinite(value)) invalid();
+      chargeScalar(value);
+      return value;
+    }
+    if (types.isProxy(value) || ancestors.has(value)) invalid();
+    const array = Array.isArray(value);
+    const prototype = Object.getPrototypeOf(value);
+    if (array ? prototype !== Array.prototype : prototype !== null && prototype !== Object.prototype) invalid();
+    if (Object.getOwnPropertySymbols(value).length > 0) invalid();
+    const length = array ? Object.getOwnPropertyDescriptor(value, 'length').value : null;
+    if (array && length > remaining) invalid();
+    const keys = Object.getOwnPropertyNames(value);
+    if (array && keys.length !== length + 1) invalid();
+    const size = array ? length : keys.length;
+    // Delimiters and commas. Charge each occurrence, including shared subtrees.
+    remaining -= 2 + Math.max(0, size - 1);
+    if (remaining < 0) invalid();
+    const copy = array ? [] : Object.create(null);
+    ancestors.add(value);
+    stack.push({ value, copy, array, keys, size, index: 0 });
+    return copy;
+  }
+
+  const snapshot = copyValue(payload);
+  while (stack.length > 0) {
+    const frame = stack[stack.length - 1];
+    const { value, copy, array, keys, size, index } = frame;
+    if (index === size) {
+      ancestors.delete(value);
+      stack.pop();
+      continue;
+    }
+    const key = array ? String(index) : keys[index];
+    if (!array) {
+      // The same disallowed member names as parseJsonStrict.
+      if (key === '__proto__' || key === 'constructor' || key === 'prototype') invalid();
+      remaining -= 1; // colon
+      chargeScalar(key);
+    }
+    const desc = Object.getOwnPropertyDescriptor(value, key);
+    if (!desc || !('value' in desc) || 'get' in desc || 'set' in desc || desc.enumerable !== true) invalid();
+    frame.index += 1;
+    copy[key] = copyValue(desc.value);
+  }
+  return snapshot;
+}
+
+// Live calls and saved receipt checks share the request binding rules. Returns { error } for unusable requests, and otherwise
+// the canonical text, whether it asks for the optional artifact, and refusalFor(receipt), which says why a receipt does not
+// answer it, or null.
+const BINDING_HELPERS = Object.freeze({
+  canonicalize, sha256Hex, parseJsonStrict, isLowerHex, isPlainObject, maxBodyBytes: MAX_STANDARD_BODY_BYTES,
+});
+
+function requestBinding(operation, payload, { maxBytes = MAX_STANDARD_BODY_BYTES } = {}) {
+  const { lane, kind, schema, label, echoes, optionalEchoes, bind, artifactRequested } = operation;
+  if (!lane && !isPlainObject(payload)) return { error: `${label} payload must be a JSON object.` };
   let body;
   try {
+    if (lane) {
+      payload = snapshotLaneRequest(payload, maxBytes);
+      if (!isPlainObject(payload)) return { error: `${label} payload must be a JSON object.` };
+    }
     body = canonicalize(payload);
   } catch {
     return { error: `${label} payload contains values outside the JSON data model.` };
@@ -2003,21 +2401,30 @@ function requestBinding(operation, payload) {
   const inexact = documentIntegerRefusal(operation.tool, payload);
   if (inexact !== null) return { error: inexact };
   const expectedDocSha = sha256Hex(body);
-  const echoed = [...echoes, ...optionalEchoes.filter((field) => payload[field] !== undefined)]
-    .map((field) => [field, payload[field]]);
-  // Every check reads its request with care. Should one still meet a member it cannot read, the request is refused by name, and the
-  // caller learns that nothing was compared.
-  let checkRequest;
-  let requested;
+  let document, echoed, checkRequest, requested;
   try {
-    checkRequest = bind ? bind(payload) : () => null;
-    requested = artifactRequested ? artifactRequested(payload) : null;
+    document = lane ? parseJsonStrict(body) : payload;
+    const hookDocument = lane ? immutableJson(document) : document;
+    echoed = [...echoes, ...optionalEchoes.filter(field => hookDocument[field] !== undefined)].map(field => [field, hookDocument[field]]);
+    checkRequest = bind ? bind(hookDocument, body, BINDING_HELPERS) : () => null;
+    requested = artifactRequested ? artifactRequested(hookDocument) : null;
+    if (lane) {
+      if (checkRequest instanceof Promise) void checkRequest.catch(() => {});
+      if (requested instanceof Promise) void requested.catch(() => {});
+      const validRequested = typeof requested === 'boolean' || (isPlainObject(requested) &&
+        Object.values(requested).length > 0 && Object.values(requested).every(v => typeof v === 'boolean'));
+      if (typeof checkRequest !== 'function' || (artifactRequested && !validRequested)) {
+        throw new TypeError('Invalid binding hook result.');
+      }
+      if (isPlainObject(requested)) requested = Object.freeze(Object.assign(Object.create(null), requested));
+    }
   } catch {
     return { error: `${label} payload has a member of another type than the request takes, so no receipt can be held to it.` };
   }
   return {
     error: null,
     body,
+    document,
     requested,
     refusalFor(receipt) {
       if (receipt.kind !== kind || receipt.schema !== schema) {
@@ -2026,12 +2433,16 @@ function requestBinding(operation, payload) {
       if (receipt.doc_sha256 !== expectedDocSha) {
         return `Signed ${kind} receipt doc_sha256 disagrees with submitted request.`;
       }
-      const mismatched = echoed.find(([field, value]) => receipt[field] !== value);
-      if (mismatched !== undefined) {
-        return `Signed ${kind} receipt ${mismatched[0]} disagrees with submitted request.`;
-      }
       try {
-        return checkRequest(receipt);
+        const mismatched = echoed.find(([field, value]) => lane
+          ? value === undefined || !Object.hasOwn(receipt, field) || canonicalize(receipt[field]) !== canonicalize(value)
+          : receipt[field] !== value);
+        if (mismatched !== undefined) return `Signed ${kind} receipt ${mismatched[0]} disagrees with submitted request.`;
+        const outcome = checkRequest(lane ? immutableJson(receipt) : receipt);
+        if (!lane || outcome === null) return outcome;
+        if (outcome instanceof Promise) void outcome.catch(() => {});
+        if (typeof outcome === 'string' && outcome.trim()) return `Signed ${kind} receipt disagrees with submitted request.`;
+        throw new TypeError('Invalid binding check result.');
       } catch {
         return `Signed ${kind} receipt disagrees with submitted request: a member that answers it is missing or malformed.`;
       }
@@ -2046,6 +2457,50 @@ export const COMPUTE_API_SLUGS = Object.freeze([...new Set(COMPUTE_OPERATIONS.ma
 export function computeOperationFor(slug, receipt) {
   const operations = COMPUTE_OPERATIONS.filter((operation) => operation.api === slug);
   return operations.find((operation) => operation.kind === receipt?.kind) ?? operations[0] ?? null;
+}
+
+const RESPONSE_EXACT_NUMBER_KINDS = new Set([...COMPUTE_OPERATIONS, ...DOMAIN_LEDGER_WRITES]
+  .filter(op => op.responseExactNumbers === true).map(op => op.kind));
+
+export function hasResponseExactNumbers(receipt, expectedOperation) {
+  return RESPONSE_EXACT_NUMBER_KINDS.has(receipt?.kind) ||
+    computeOperationFor(expectedOperation, receipt)?.responseExactNumbers === true;
+}
+
+const RECEIPT_EXACT_NUMBER_KINDS = new Set([...COMPUTE_OPERATIONS, ...DOMAIN_LEDGER_WRITES]
+  .filter(op => op.receiptExactNumbers === true).map(op => op.kind));
+
+export function hasReceiptExactNumbers(receipt, expectedOperation) {
+  return RECEIPT_EXACT_NUMBER_KINDS.has(receipt?.kind) ||
+    computeOperationFor(expectedOperation, receipt)?.receiptExactNumbers === true;
+}
+
+function assertExactResponseNumber({ rawToken, value }) {
+  if (!/^-?(?:0|[1-9][0-9]*)$/.test(rawToken) || !Number.isSafeInteger(value) || rawToken === '-0') {
+    throw new SyntaxError('invalid_exact_integer');
+  }
+}
+
+export function checkExactReceiptJson(rawText) {
+  parseJsonStrict(rawText, { onNumber: assertExactResponseNumber });
+}
+
+export function savedReceiptNumberRefusal(receipt, expectedOperation, rawText, { isArtifact = false } = {}) {
+  if (rawText === undefined) return null;
+  const needsExactNumbers = hasResponseExactNumbers(receipt, expectedOperation) ||
+    (isArtifact !== true && hasReceiptExactNumbers(receipt, expectedOperation));
+  if (!needsExactNumbers) return null;
+  try {
+    checkExactReceiptJson(rawText);
+    return null;
+  } catch {
+    return {
+      ok: false,
+      code: 'invalid_json_receipt',
+      reason: 'Saved receipt JSON contains a non-exact number token.',
+      request_binding_checked: false,
+    };
+  }
 }
 
 // Reads the text of the request that a saved receipt should answer, under the integer policy of its own operation, as the live
@@ -2074,11 +2529,12 @@ export function savedRequestBinding(receipt, expectedOperation, expectedDocument
   }
   const operation = computeOperationFor(expectedOperation, receipt);
   if (operation === null) return { error: `expected_operation must be one of: ${COMPUTE_API_SLUGS.join(', ')}.` };
-  const { error, ...binding } = requestBinding(operation, expectedDocument);
-  return error === null ? { error, binding } : { error: `expected_document cannot be used. ${error}` };
+  const { error, body, requested, refusalFor } = requestBinding(operation, expectedDocument, { maxBytes: MAX_RESPONSE_BYTES });
+  return error === null ? { error, binding: { body, requested, refusalFor } } : { error: `expected_document cannot be used. ${error}` };
 }
 
-export const LIVE_APIS = Object.freeze([
+const freezeCatalog = value => (!value || typeof value !== 'object' ? value : (Object.values(value).forEach(freezeCatalog), Object.freeze(value)));
+export const LIVE_APIS = freezeCatalog([
   {
     slug: 'bom',
     name: 'BOM & Inventory Verification API',
@@ -2686,7 +3142,29 @@ export const LIVE_APIS = Object.freeze([
     docs_url: 'https://presencis.dev/apis/board-assurance-pack/',
     mcp_tools: ['assemble_board_pack'],
   },
+  {
+    slug: 'snomed_subsumption',
+    name: 'SNOMED CT Subsumption Verification API',
+    domain: 'Clinical & Healthcare Safety',
+    note: 'Verify active IS-A ancestry in a caller-supplied SNOMED CT snapshot (BYOS). Decision support and Tier A interoperability verification only. No terminology release is bundled, and the receipt carries only the SHA-256 digest of the licence reference.',
+    tier: 'public_sandbox_or_key',
+    operations: ['POST /v1/clinical/snomed-subsumption'],
+    limit: '512 KiB JSON body · 1-4096 concepts · <= 64 parents per source · <= 16384 edges · 3 Compute Credits',
+    docs_url: 'https://presencis.dev/apis/snomed-subsumption/',
+    mcp_tools: ['verify_snomed_subsumption'],
+  },
+  ...DOMAIN_CATALOG,
 ]);
+export const CORE_APIS = Object.freeze(LIVE_APIS.slice(0, LIVE_APIS.length - DOMAIN_CATALOG.length));
+export const OPERATION_CATALOG = compileAgentCatalog({
+  liveApis: LIVE_APIS, coreApis: CORE_APIS, computeOperations: COMPUTE_OPERATIONS,
+  plugins: MCP_PLUGINS, domainOperations: DOMAIN_OPERATIONS,
+});
+assertAgentNamespace({
+  coreFlags: CORE_FLAGS, plugins: MCP_PLUGINS, domainOperations: DOMAIN_OPERATIONS,
+  domainLedgers: DOMAIN_LEDGERS, catalog: OPERATION_CATALOG,
+});
+
 // Every API scope a key can carry, and the subset an evaluation key can call, in the order the API lists them.
 export const ALL_APIS = Object.freeze(LIVE_APIS.map((api) => api.slug));
 export const SANDBOX_APIS = Object.freeze(
@@ -2772,7 +3250,7 @@ class ResponseTooLargeError extends Error {
   }
 }
 
-async function readBoundedText(response, maxBytes) {
+async function readBoundedText(response, maxBytes, fatal = false) {
   const declared = Number(response.headers.get('content-length'));
   if (Number.isFinite(declared) && declared > maxBytes) {
     throw new ResponseTooLargeError(maxBytes);
@@ -2794,12 +3272,224 @@ async function readBoundedText(response, maxBytes) {
     }
     chunks.push(buf);
   }
-  return Buffer.concat(chunks, total).toString('utf8');
+  const bytes = Buffer.concat(chunks, total);
+  return fatal ? new TextDecoder('utf-8', { fatal: true, ignoreBOM: true }).decode(bytes) : bytes.toString('utf8');
+}
+
+const clientState = new WeakMap();
+const pipelineSubmissions = new WeakMap();
+
+// Read agent settings by identity, including views of a client.
+export function getClientAgentOptions(client) {
+  const state = clientState.get(client);
+  if (state === undefined) return undefined;
+  return { suite: state.suite, budget: state.budget };
+}
+
+const AUXILIARY_PATHS = new Set(['/v1/whoami', '/v1/health', '/v1/openapi.json', '/.well-known/presencis-verify-keys.json']);
+const MANAGED_PLANS = new Set([
+  'free_sandbox', 'payg_prepaid', 'tier1_monthly', 'builder_monthly', 'scale_monthly', 'enterprise_monthly', 'enterprise_contract',
+]);
+
+function serializeRequest(body, maxBytes) {
+  if (body === undefined) return {};
+  let serialized;
+  try {
+    serialized = typeof body === 'string' ? body : JSON.stringify(body);
+    if (typeof serialized !== 'string') throw new TypeError();
+  } catch {
+    return { ok: false, http_status: 0, code: 'invalid_request_body', error: 'Request body could not be serialized to JSON.' };
+  }
+  if (Buffer.byteLength(serialized, 'utf8') > maxBytes) {
+    return { ok: false, http_status: 0, code: 'payload_too_large', error: `Request body exceeds ${maxBytes} bytes.` };
+  }
+  return { serialized };
+}
+
+function submissionRefusal(code) {
+  return { ok: false, http_status: 0, code, error: code };
+}
+
+function accountIdentity(state, origin, credential) {
+  const identity = state.shared.identity;
+  if (!identity) return null;
+  if (identity.origin === origin && identity.credential === credential && Date.now() < identity.expiresAt) return identity;
+  state.shared.identity = null;
+  return null;
+}
+
+function submissionPricing(state, operation, origin, credential) {
+  const statelessKeyed = Boolean(credential && operation.method === 'POST' && !operation.ledger);
+  const identity = statelessKeyed ? accountIdentity(state, origin, credential) : null;
+  const ceiling = statelessKeyed && identity?.pricing !== 'managed' ? Math.max(operation.credits, 50) : operation.credits;
+  return { statelessKeyed, identity, ceiling };
+}
+
+export function bindPendingSubmission(client, method, path, body, {
+  maxRequestBytes = MAX_STANDARD_BODY_BYTES, bindBytes = false,
+} = {}) {
+  const state = clientState.get(client);
+  if (state === undefined) return { ok: true };
+  const prepared = serializeRequest(body, maxRequestBytes);
+  if (prepared.ok === false) return prepared;
+  const { idempotencyKey } = state;
+  if (idempotencyKey !== undefined) {
+    let fingerprint;
+    try {
+      fingerprint = submissionFingerprint(method, path, prepared.serialized, { bindBytes });
+    } catch {
+      return submissionRefusal('invalid_request_body');
+    }
+    if (!bindSubmission(state.shared.submissions, idempotencyKey, fingerprint, `${method} ${path}`)) {
+      return submissionRefusal('idempotency_key_conflict');
+    }
+  }
+  return { ok: true, serialized: prepared.serialized };
+}
+
+// Admit a composed operation before it can make auxiliary requests.
+export async function withOperationAdmission(client, operationName, fn, { body } = {}) {
+  const state = clientState.get(client);
+  if (state === undefined) return await fn(client);
+  const operation = OPERATION_CATALOG.find(operationName);
+  if (!operation) return submissionRefusal('pricing_unavailable');
+  if (state.suite !== undefined && !operation.suites.includes(state.suite)) return submissionRefusal('suite_violation');
+  if (body !== undefined) {
+    // Keep the request binding even if the budget refuses the operation.
+    const binding = bindPendingSubmission(client, operation.method, operation.path, body);
+    if (!binding.ok) return binding;
+  } else if (state.idempotencyKey !== undefined &&
+      hasIdempotencyRouteConflict(state.shared.submissions, state.idempotencyKey, operation.method, operation.path)) {
+    return submissionRefusal('idempotency_key_conflict');
+  }
+  const key = readEnvApiKey(client._explicitApiKey);
+  const { ceiling } = submissionPricing(state, operation, client.apiBase, key);
+  const admission = reserveCredits(state.budget, ceiling, operation.operation);
+  if (!admission.ok) return { ...admission, http_status: 0 };
+  const preReservation = { operation: operation.operation, token: admission.token, ceiling, used: false };
+  try {
+    const admitted = clientView(client, { preReservation });
+    // Key discovery on the temporary view still warms the calling client's cache.
+    Object.defineProperty(admitted, '_keysCache', {
+      get: () => client._keysCache,
+      set: cache => { client._keysCache = cache; },
+    });
+    return await fn(admitted);
+  } finally {
+    if (!preReservation.used) {
+      preReservation.used = true;
+      settleCredits(preReservation.token, 'released');
+    }
+  }
+}
+
+async function executeSubmission(client, preparedRequest, finish) {
+  const { method, path, body, authMode = 'optional', maxRequestBytes = MAX_STANDARD_BODY_BYTES,
+    bindBytes = false, resolveTenant, expectedTenantId } = preparedRequest;
+  const state = clientState.get(client);
+  const operation = OPERATION_CATALOG.matchRoute(method, path);
+  if (!operation) return submissionRefusal('pricing_unavailable');
+  if (state.suite !== undefined && !operation.suites.includes(state.suite)) return submissionRefusal('suite_violation');
+  if (expectedTenantId !== undefined && !WHOAMI_FIELDS.tenant_id(expectedTenantId)) {
+    return invalidLedgerArgument('Invalid expectedTenantId.');
+  }
+  const apiBase = client.apiBase;
+  const credential = authMode === 'none' ? null : readEnvApiKey(client._explicitApiKey);
+  if ((operation.authRequired || authMode === 'required') && !credential) {
+    return { ok: false, http_status: 0, code: 'missing_api_key', error: LEDGER_KEY_REQUIRED };
+  }
+  const binding = bindPendingSubmission(client, method, path, body, { maxRequestBytes, bindBytes });
+  if (!binding.ok) return binding;
+  const { serialized } = binding;
+  const { budget, idempotencyKey } = state;
+
+  const { statelessKeyed, identity, ceiling: required } = submissionPricing(state, operation, apiBase, credential);
+  const pending = state.preReservation;
+  const preReservation = pending && !pending.used && pending.operation === operation.operation ? pending : undefined;
+  if (preReservation && budgetStateSnapshot(budget).blocked) return submissionRefusal('credit_accounting_conflict');
+  if (preReservation && required > preReservation.ceiling) return submissionRefusal('pricing_unavailable');
+  let ceiling = preReservation?.ceiling ?? required;
+  const admission = preReservation ? { ok: true, token: preReservation.token } : reserveCredits(budget, ceiling, operation.operation);
+  if (!admission.ok) return admission;
+  const context = { client, method, path, serialized, idempotencyKey, credential, apiBase, token: admission.token, entered: false };
+  activeSubmissions.add(context);
+  let outcome = 'released';
+  try {
+    if (preReservation) preReservation.used = true;
+    let confirmedCeiling = required;
+    if (statelessKeyed && !identity && state.metered) {
+      const account = await client.whoami();
+      if (!account.ok) return account;
+      if (accountIdentity(state, apiBase, credential)?.pricing === 'managed') confirmedCeiling = operation.credits;
+    }
+    if (confirmedCeiling < ceiling) {
+      const reduced = reserveCredits(budget, confirmedCeiling, operation.operation, context.token);
+      if (!reduced.ok) return reduced;
+      ceiling = confirmedCeiling;
+    }
+    const tenant = resolveTenant ? await resolveTenant() : null;
+    if (resolveTenant && !tenant.ok) return tenant;
+    const result = await finish(context, tenant);
+    if (context.entered) outcome = result.signed === true && result.offline_verification?.ok === true ? 'verified' : 'uncertain';
+    return result;
+  } finally {
+    activeSubmissions.delete(context);
+    if (context.entered && outcome === 'released') outcome = 'uncertain';
+    settleCredits(context.token, outcome);
+    state.accountSubmission?.({
+      credits_accounted: context.entered ? ceiling : 0,
+      ...(context.entered && { credits_reserved: ceiling }),
+      ...(context.evidence?.credits_reported !== undefined && { credits_reported: context.evidence.credits_reported }),
+    });
+  }
+}
+
+const activeSubmissions = new WeakSet();
+
+function clientView(client, options, properties = {}) {
+  const state = clientState.get(client);
+  if (state === undefined) throw new TypeError('Invalid agent configuration.');
+  const clone = Object.assign(Object.create(Object.getPrototypeOf(client)), client, properties);
+  clientState.set(clone, { ...state, ...options });
+  return clone;
+}
+
+export function deriveClientView(client, {
+  suite, idempotencyKey, observer, hasObserver = observer !== undefined, accountSubmission, pipelines, pipelineTrust,
+} = {}) {
+  const state = clientState.get(client);
+  if (state === undefined) throw new TypeError('Invalid agent configuration.');
+  const options = {};
+  if (pipelines !== undefined) options.pipelines = pipelines === true;
+  if (pipelineTrust !== undefined) options.pipelineTrust = loadPipelineTrust(pipelineTrust, client.apiBase);
+  if (suite !== undefined) {
+    if (!SUITES.includes(suite) || (state.suite !== undefined && suite !== state.suite)) throw new TypeError('suite_violation');
+    options.suite = suite;
+  }
+  if (idempotencyKey !== undefined) {
+    validateIdempotencyKey(idempotencyKey);
+    if (state.idempotencyKey !== undefined && idempotencyKey !== state.idempotencyKey) {
+      throw new TypeError('idempotency_key_conflict');
+    }
+    options.idempotencyKey = idempotencyKey;
+  }
+  if (accountSubmission !== undefined) options.accountSubmission = accountSubmission;
+  return clientView(client, options, hasObserver ? { _observer: observer } : {});
 }
 
 export class PresencisApiClient {
-  constructor({ apiBase, schemasBase = DEFAULT_SCHEMAS_BASE, apiKey, timeoutMs = DEFAULT_TIMEOUT_MS, fetchImpl = globalThis.fetch } = {}) {
+  constructor({ apiBase, schemasBase = DEFAULT_SCHEMAS_BASE, apiKey, timeoutMs = DEFAULT_TIMEOUT_MS, fetchImpl = globalThis.fetch, maxCredits, budget, suite,
+    pipelines = process.env.PRESENCIS_PIPELINES_ENABLED === 'true', pipelineTrust } = {}) {
+    if ((budget !== undefined && (!isCreditBudget(budget) || maxCredits !== undefined)) ||
+        (maxCredits !== undefined && (!Number.isSafeInteger(maxCredits) || maxCredits < 0)) ||
+        (suite !== undefined && !SUITES.includes(suite))) throw new TypeError('Invalid agent configuration.');
     this.apiBase = resolveApiBase(apiBase, DEFAULT_API_BASE);
+    const trust = pipelines === true && pipelineTrust !== undefined ? loadPipelineTrust(pipelineTrust, this.apiBase) : null;
+    clientState.set(this, {
+      budget: budget ?? new CreditBudget(maxCredits), suite, pipelines: pipelines === true, pipelineTrust: trust,
+      metered: budget !== undefined || maxCredits !== undefined,
+      shared: { submissions: createSubmissionState(), identity: null },
+    });
     this.schemasBase = resolveApiBase(schemasBase, DEFAULT_SCHEMAS_BASE);
     this._explicitApiKey = apiKey;
     this.timeoutMs = timeoutMs;
@@ -2810,13 +3500,29 @@ export class PresencisApiClient {
 
   // This client again, telling observer of each request at the moment it is handed to the transport, and of each HTTP response at
   // the moment it arrives. A request that is refused on this machine is never handed over, so nobody is told of it.
-  observedBy(observer) {
-    return Object.assign(Object.create(Object.getPrototypeOf(this)), this, { _observer: observer });
+  observedBy(observer, accountSubmission) {
+    return deriveClientView(this, { observer, hasObserver: observer !== undefined || accountSubmission === undefined, accountSubmission });
   }
 
-  async _send(url, init) {
+  get budget() { return clientState.get(this).budget; }
+  get suite() { return clientState.get(this).suite; }
+
+  withSuite(suite) {
+    if (suite === undefined) throw new TypeError('suite_violation');
+    return deriveClientView(this, { suite });
+  }
+
+  withIdempotencyKey(key) {
+    if (key === undefined) throw new TypeError('invalid_idempotency_key');
+    return deriveClientView(this, { idempotencyKey: key });
+  }
+
+  async _send(url, init, submission) {
+    if (typeof this._fetch !== 'function') throw new TypeError('HTTP transport unavailable.');
     this._observer?.onRequest();
+    if (submission) submission.entered = true;
     const response = await this._fetch(url, init);
+    if (submission?.token) submission.evidence = observeCredits(submission.token, response);
     this._observer?.onResponse();
     return response;
   }
@@ -2826,16 +3532,18 @@ export class PresencisApiClient {
   }
 
   listApis() {
+    const { suite } = clientState.get(this);
     return {
       ok: true,
       api_base: this.apiBase,
       console_url: 'https://console.presencis.dev/login',
       library_url: 'https://presencis.dev/apis/',
-      openapi_url: `${this.apiBase}/v1/openapi.json`,
+      ...(suite === undefined && { openapi_url: `${this.apiBase}/v1/openapi.json` }),
       keys_url: `${this.apiBase}/.well-known/presencis-verify-keys.json`,
       pinned_wasm_sha256: WASM_SHA256,
       api_key_configured: this.hasApiKey(),
-      apis: LIVE_APIS,
+      apis: suite === undefined ? LIVE_APIS : LIVE_APIS.filter(row =>
+        OPERATION_CATALOG.forSuite(suite).some(op => op.api === row.slug)),
       offline_tools: ['verify_receipt_offline', 'verify_tape_offline', 'verify_tfpak_offline'],
     };
   }
@@ -2847,44 +3555,43 @@ export class PresencisApiClient {
     maxResponseBytes = MAX_RESPONSE_BYTES,
     missingKeyError = LEDGER_KEY_REQUIRED,
     exactIntFields = null,
+    exactNumbers = false,
+    receiptExactNumbers = false,
+    submission,
   } = {}) {
-    const headers = {
-      Accept: 'application/json',
-      'User-Agent': `@presencis/mcp/${PACKAGE_VERSION}`,
-    };
-    if (authMode === 'required' || authMode === 'optional') {
-      const apiKey = readEnvApiKey(this._explicitApiKey);
-      if (authMode === 'required' && !apiKey) {
-        return {
-          ok: false,
-          http_status: 0,
-          code: 'missing_api_key',
-          error: missingKeyError,
-        };
+    const state = clientState.get(this);
+    if (state.suite !== undefined && path === '/v1/openapi.json') return submissionRefusal('suite_violation');
+    if (submission === undefined && (method !== 'GET' || !AUXILIARY_PATHS.has(path) || body !== undefined)) {
+      const operation = OPERATION_CATALOG.matchRoute(method, path);
+      if (budgetStateSnapshot(state.budget).blocked) return submissionRefusal('credit_accounting_conflict');
+      if (operation || state.metered || state.suite !== undefined || state.idempotencyKey !== undefined) {
+        return submissionRefusal(state.suite !== undefined && !operation?.suites.includes(state.suite)
+          ? 'suite_violation' : 'pricing_unavailable');
       }
-      if (apiKey) {
-        headers.Authorization = `Bearer ${apiKey}`;
+    }
+    const headers = { Accept: 'application/json', 'User-Agent': `@presencis/mcp/${PACKAGE_VERSION}` };
+    const apiKey = authMode === 'none' ? null : readEnvApiKey(this._explicitApiKey);
+    if (authMode === 'required' && !apiKey) {
+      return { ok: false, http_status: 0, code: 'missing_api_key', error: missingKeyError };
+    }
+    if (apiKey) headers.Authorization = `Bearer ${apiKey}`;
+    const prepared = serializeRequest(body, maxRequestBytes);
+    if (prepared.ok === false) return prepared;
+    const { serialized } = prepared;
+    if (serialized !== undefined) headers['Content-Type'] = 'application/json';
+    if (submission !== undefined) {
+      if (!activeSubmissions.has(submission) || submission.client !== this || submission.entered ||
+          submission.method !== method || submission.path !== path || submission.serialized !== serialized ||
+          submission.credential !== apiKey || submission.apiBase !== this.apiBase) return submissionRefusal('pricing_unavailable');
+      activeSubmissions.delete(submission);
+      if (budgetStateSnapshot(state.budget).blocked) return submissionRefusal('credit_accounting_conflict');
+      if (submission.idempotencyKey !== undefined) headers['Idempotency-Key'] = submission.idempotencyKey;
+      if (submission.pipelineCeiling !== undefined) {
+        headers[submission.neutralCeiling ? 'X-Max-Credits' : 'X-Presencis-Max-Credits'] = String(submission.pipelineCeiling);
       }
     }
 
-    let serialized;
-    if (body !== undefined) {
-      try {
-        serialized = typeof body === 'string' ? body : JSON.stringify(body);
-      } catch {
-        return { ok: false, http_status: 0, code: 'invalid_request_body', error: 'Request body could not be serialized to JSON.' };
-      }
-      if (Buffer.byteLength(serialized, 'utf8') > maxRequestBytes) {
-        return {
-          ok: false,
-          http_status: 0,
-          code: 'payload_too_large',
-          error: `Request body exceeds ${maxRequestBytes} bytes.`,
-        };
-      }
-      headers['Content-Type'] = 'application/json';
-    }
-
+    const destination = submission?.idempotencyKey === undefined ? this.apiBase + path : 'the hosted endpoint';
     let response;
     try {
       response = await this._send(this.apiBase + path, {
@@ -2893,22 +3600,29 @@ export class PresencisApiClient {
         body: serialized,
         redirect: 'error',
         signal: AbortSignal.timeout(this.timeoutMs),
-      });
+      }, submission);
     } catch (err) {
+      if (submission?.evidence?.ok === false) return submission.evidence;
       const isTimeout = err && (err.name === 'TimeoutError' || err.name === 'AbortError');
       return {
         ok: false,
         http_status: 0,
         code: isTimeout ? 'request_timeout' : 'network_error',
         error: isTimeout
-          ? `Request to ${this.apiBase}${path} timed out after ${this.timeoutMs} ms.`
-          : `Network error calling ${this.apiBase}${path} (redirects are disallowed for credential safety).`,
+          ? `Request to ${destination} timed out after ${this.timeoutMs} ms.`
+          : `Network error calling ${destination} (redirects are disallowed for credential safety).`,
       };
+    }
+
+    if (submission?.evidence?.ok === false) {
+      // Stop reading once the reservation evidence has blocked paid access.
+      try { void response.body?.cancel().catch(() => {}); } catch { /* Billing evidence takes precedence. */ }
+      return submission.evidence;
     }
 
     let text;
     try {
-      text = await readBoundedText(response, maxResponseBytes);
+      text = await readBoundedText(response, maxResponseBytes, submission?.retainProof === true);
     } catch (err) {
       const isTooLarge = err instanceof ResponseTooLargeError;
       return {
@@ -2917,20 +3631,35 @@ export class PresencisApiClient {
         code: isTooLarge ? 'response_too_large' : 'response_read_error',
         error: isTooLarge
           ? err.message
-          : `Failed reading HTTP ${response.status} response body from ${this.apiBase}${path}.`,
+          : `Failed reading HTTP ${response.status} response body from ${destination}.`,
       };
     }
 
     let parsed;
     try {
+      const checkReceiptNumbers = exactNumbers !== true && receiptExactNumbers === true;
+      let receiptSlice;
       // A number that is not exact makes the answer unusable. A member of another type is left to the caller, which names it.
       parsed = parseJsonStrict(text, {
-        onNumber({ field, rawToken, value }) {
+        onMember: checkReceiptNumbers ? ({ field, depth, start, end }) => {
+          if (depth === 1 && field === 'receipt') receiptSlice = { start, end };
+        } : null,
+        onNumber(number) {
+          if (exactNumbers === true) assertExactResponseNumber(number);
+          const { field, rawToken, value } = number;
           if (exactIntFields?.has(field) && !isExactNonNegSafeIntegerToken(rawToken, value)) {
             throw new SyntaxError('invalid_exact_integer');
           }
         },
       });
+      if (checkReceiptNumbers && isPlainObject(parsed)) {
+        if (Object.hasOwn(parsed, 'receipt')) {
+          if (!receiptSlice) throw new SyntaxError('invalid_json');
+          checkExactReceiptJson(text.slice(receiptSlice.start, receiptSlice.end));
+        } else if (Object.hasOwn(parsed, 'receipt_sha256')) {
+          checkExactReceiptJson(text);
+        }
+      }
     } catch {
       return {
         ok: false,
@@ -2945,7 +3674,95 @@ export class PresencisApiClient {
       http_status: response.status,
       headers: response.headers,
       data: parsed,
+      ...(submission?.retainProof && { raw: text }),
     };
+  }
+
+  async runPipeline({ request_json: raw, idempotency_key: key, max_credits: maxCredits } = {}) {
+    const state = clientState.get(this);
+    if (!state.pipelines) return submissionRefusal('pipelines_disabled');
+    if (state.suite !== undefined) return submissionRefusal('suite_violation');
+    const { budget, pipelineTrust: trust } = state;
+    if (!trust || trust.origin !== this.apiBase) return submissionRefusal('pipeline_trust_unavailable');
+    if (state.idempotencyKey !== undefined) return submissionRefusal('duplicate_idempotency_key');
+    const credential = readEnvApiKey(this._explicitApiKey);
+    if (!credential) return submissionRefusal('missing_api_key');
+    let prepared;
+    try {
+      validateIdempotencyKey(key);
+      prepared = preparePipelineRequest(raw, maxCredits, trust);
+    } catch (error) {
+      return submissionRefusal(/^[a-z][a-z0-9_]{0,79}$/.test(error.message) ? error.message : 'invalid_pipeline_request');
+    }
+    const route = 'POST ' + PIPELINE_PATH;
+    const identity = sha256Hex(canonicalize([this.apiBase, credential, key]));
+    const fingerprint = submissionFingerprint('POST', PIPELINE_PATH,
+      canonicalize([prepared.request, prepared.ceiling, trust.profile.brand_id, trust.profile.revision]));
+    if (!bindSubmission(state.shared.submissions, key, fingerprint, route)) return submissionRefusal('idempotency_key_conflict');
+    const submissions = pipelineSubmissions.get(budget) ?? new Map();
+    pipelineSubmissions.set(budget, submissions);
+    let entry = submissions.get(identity);
+    if (entry && entry.fingerprint !== fingerprint) return submissionRefusal('idempotency_key_conflict');
+    if (entry?.active) return submissionRefusal('pipeline_in_progress');
+    if (!entry) {
+      const reservation = reserveCredits(budget, prepared.worst, 'run_pipeline');
+      if (!reservation.ok) return { ...reservation, http_status: 0 };
+      entry = { fingerprint, token: reservation.token };
+      submissions.set(identity, entry);
+    }
+    const submission = {
+      client: this, method: 'POST', path: PIPELINE_PATH, serialized: prepared.body, idempotencyKey: key,
+      credential, apiBase: this.apiBase, token: entry.token, entered: false, retainProof: true,
+      pipelineCeiling: prepared.headerCeiling, neutralCeiling: trust.profile.mode !== 'first_party',
+    };
+    entry.active = true;
+    activeSubmissions.add(submission);
+    try {
+      const response = await this._requestJson('POST', PIPELINE_PATH, { body: prepared.body, authMode: 'required',
+        maxRequestBytes: PIPELINE_LIMIT, maxResponseBytes: PIPELINE_LIMIT, submission });
+      const { http_status, data } = response;
+      const receipt = data?.receipt ?? data;
+      if (http_status === 200 || http_status === 422 && Object.hasOwn(receipt ?? {}, 'chain_profile')) {
+        const verification = await verifyPipelineResponse(response.raw, http_status, trust, prepared);
+        if (!verification.ok) return { ...verification, http_status };
+        const digest = sha256Hex(response.raw);
+        const actual = verification.credits.total;
+        if ((entry.digest && entry.digest !== digest) ||
+            (submission.evidence?.credits_reported !== undefined && submission.evidence.credits_reported !== actual)) {
+          return { ok: false, code: 'credit_accounting_conflict', http_status };
+        }
+        if (entry.token) {
+          if (actual > 0) {
+            const reduced = reserveCredits(budget, actual, 'run_pipeline', entry.token);
+            if (!reduced.ok) return { ...reduced, http_status };
+          }
+          settleCredits(entry.token, actual === 0 ? 'released' : 'verified');
+          delete entry.token;
+          entry.digest = digest;
+        }
+        return { ok: verification.outcome === 'accepted', signed: true, http_status, credits: verification.credits,
+          offline_verification: verification, proof_json: response.raw };
+      }
+      const errorCode = isPlainObject(data) && Object.keys(data).length === 1 && typeof data.error === 'string' &&
+        /^[a-z][a-z0-9_]{0,79}$/.test(data.error) ? data.error : undefined;
+      // These error responses guarantee zero debit for this attempt. An earlier attempt may still have settled.
+      const preExecutionRefusal = errorCode !== undefined && [400, 401, 403, 404, 405, 413, 422, 429].includes(http_status) &&
+        (submission.evidence?.credits_reported ?? 0) === 0;
+      if (entry.token && !entry.uncertain && (!submission.entered || preExecutionRefusal)) {
+        settleCredits(entry.token, 'released');
+        submissions.delete(identity);
+        delete entry.token;
+      }
+      return { ok: false, http_status: http_status ?? 0, code: response.code ?? errorCode ?? 'pipeline_unavailable' };
+    } finally {
+      activeSubmissions.delete(submission);
+      entry.active = false;
+      if (entry.token && submission.entered) entry.uncertain = true;
+      if (entry.token && !entry.uncertain && !submission.entered) {
+        settleCredits(entry.token, 'released');
+        submissions.delete(identity);
+      }
+    }
   }
 
   async getKeysDocument({ forceRefresh = false } = {}) {
@@ -2983,6 +3800,8 @@ export class PresencisApiClient {
   }
 
   async getOpenApiDocument() {
+    const { suite } = clientState.get(this);
+    if (suite !== undefined) return submissionRefusal('suite_violation');
     const res = await this._requestJson('GET', '/v1/openapi.json', {
       authMode: 'none',
       maxResponseBytes: 512 * 1024,
@@ -2999,6 +3818,8 @@ export class PresencisApiClient {
   }
 
   async getSchemaDocument(slug) {
+    const { suite } = clientState.get(this);
+    if (!OPERATION_CATALOG.allowsSchema(slug, suite)) return submissionRefusal('suite_violation');
     if (!SCHEMA_SLUGS.includes(slug)) {
       return { ok: false, http_status: 0, code: 'unknown_schema', error: `Unknown Presencis JSON schema: ${String(slug)}` };
     }
@@ -3106,6 +3927,7 @@ export class PresencisApiClient {
   // The workspace, plan, API scopes, and quota behind PRESENCIS_API_KEY. The answer is unsigned account metadata,
   // so only checked members are returned: the raw response is never echoed, in results or in errors.
   async whoami() {
+    const origin = this.apiBase;
     const apiKey = readEnvApiKey(this._explicitApiKey);
     const carriesCredential = (value) => typeof value === 'string' &&
       (value.includes(apiKey) || CREDENTIAL_RE.test(value));
@@ -3150,7 +3972,22 @@ export class PresencisApiClient {
     if (leaking.length > 0) {
       return refuse('invalid_response', `The /v1/whoami response carries an API key or other credential in: ${leaking.join(', ')}.`);
     }
-    return { ok: true, http_status, api_base: this.apiBase, ...Object.fromEntries(names.map((name) => [name, data[name]])) };
+    const state = clientState.get(this);
+    const managed = MANAGED_PLANS.has(data.plan) && /^dev_[A-Za-z0-9_.-]{1,120}$/.test(data.tenant_id) &&
+      !(data.plan === 'free_sandbox' && tier === LICENSED_TIER);
+    const standalone = data.plan === 'direct_standalone' && tier === LICENSED_TIER && !/^(pub_|dev_)/.test(data.tenant_id);
+    const now = Date.now();
+    const expiresAt = Math.min(now + KEYS_CACHE_TTL_MS, data.expires_at === null ? Infinity : timestamp(data.expires_at));
+    if (this.apiBase === origin && readEnvApiKey(this._explicitApiKey) === apiKey) {
+      state.shared.identity = managed || standalone ? { origin, credential: apiKey, expiresAt,
+        pricing: managed ? 'managed' : 'standalone' } : null;
+    }
+    const account = Object.fromEntries(names.map(name => [name, data[name]]));
+    if (state.suite !== undefined) {
+      const allowed = new Set(OPERATION_CATALOG.forSuite(state.suite).map(op => op.api));
+      account.allowed_apis = account.allowed_apis.filter(api => allowed.has(api));
+    }
+    return { ok: true, http_status, api_base: this.apiBase, ...account };
   }
 
   async _verifyReceiptWithAutoRefresh(receipt, { expectedKeyId = null, keyIdPolicy = 'body' } = {}) {
@@ -3182,85 +4019,98 @@ export class PresencisApiClient {
     allowSigned422 = false,
     validateBinding = null,
     verifyArtifacts = null,
+    exactNumbers = false,
+    receiptExactNumbers = false,
+    bindBytes = false,
+    resolveTenant,
+    expectedTenantId,
   } = {}) {
-    const res = await this._requestJson(method, path, { body, authMode, maxRequestBytes, maxResponseBytes });
-    if (res.http_status === 0 || res.code) return res;
+    return executeSubmission(this, { method, path, body, authMode, maxRequestBytes, bindBytes,
+      resolveTenant, expectedTenantId }, async (submission, tenant) => {
+      const res = await this._requestJson(method, path, {
+        body: submission.serialized, authMode, maxRequestBytes, maxResponseBytes, exactNumbers, receiptExactNumbers, submission,
+      });
+      if (res.http_status === 0 || res.code) return res;
 
-    const hasReceipt = isPlainObject(res.data) && isPlainObject(res.data.receipt);
-    const signedRefusal = allowSigned422 && res.http_status === 422 && hasReceipt;
-    const expectedOkStatus = res.http_status === 200;
+      const hasReceipt = isPlainObject(res.data) && isPlainObject(res.data.receipt);
+      const signedRefusal = allowSigned422 && res.http_status === 422 && hasReceipt;
+      const expectedOkStatus = res.http_status === 200;
 
-    if (!expectedOkStatus && !signedRefusal) {
-      if (!res.ok) return unsignedApiError(res);
-      return {
+      if (!expectedOkStatus && !signedRefusal) {
+        if (!res.ok) return unsignedApiError(res, submission);
+        return {
+          ok: false,
+          http_status: res.http_status,
+          signed: false,
+          code: 'unexpected_http_status',
+          error: `Unexpected HTTP ${res.http_status} from signed endpoint (expected HTTP 200${allowSigned422 ? ' or signed 422' : ''}).`,
+        };
+      }
+
+      if (!hasReceipt) {
+        return {
+          ok: false,
+          http_status: res.http_status,
+          signed: false,
+          code: 'missing_receipt',
+          error: 'API returned success without a signed receipt object.',
+        };
+      }
+
+      const expectedKeyId = Object.hasOwn(res.data, 'key_id') ? res.data.key_id : null;
+      const verification = await this._verifyReceiptWithAutoRefresh(res.data.receipt, {
+        expectedKeyId,
+        keyIdPolicy,
+      });
+      // Everything below this line handles an authentic receipt.
+      if (!verification.ok) return unverifiedRefusal(res.http_status, verification);
+
+      // An authentic receipt that still cannot be accepted for this request. It may be the answer to somebody else's, so it
+      // is withheld, and so are its key_id, its digest, and everything that came beside it. offline_verification is built
+      // member by member for that reason: the passing result names the receipt it was made for.
+      const refuseAuthentic = (code, reason) => ({
         ok: false,
         http_status: res.http_status,
-        signed: false,
-        code: 'unexpected_http_status',
-        error: `Unexpected HTTP ${res.http_status} from signed endpoint (expected HTTP 200${allowSigned422 ? ' or signed 422' : ''}).`,
-      };
-    }
-
-    if (!hasReceipt) {
-      return {
-        ok: false,
-        http_status: res.http_status,
-        signed: false,
-        code: 'missing_receipt',
-        error: 'API returned success without a signed receipt object.',
-      };
-    }
-
-    const expectedKeyId = Object.hasOwn(res.data, 'key_id') ? res.data.key_id : null;
-    const verification = await this._verifyReceiptWithAutoRefresh(res.data.receipt, {
-      expectedKeyId,
-      keyIdPolicy,
-    });
-    // Everything below this line handles an authentic receipt.
-    if (!verification.ok) return unverifiedRefusal(res.http_status, verification);
-
-    // An authentic receipt that still cannot be accepted for this request. It may be the answer to somebody else's, so it
-    // is withheld, and so are its key_id, its digest, and everything that came beside it. offline_verification is built
-    // member by member for that reason: the passing result names the receipt it was made for.
-    const refuseAuthentic = (code, reason) => ({
-      ok: false,
-      http_status: res.http_status,
-      signed: true,
-      code,
-      error: reason,
-      offline_verification: {
-        ok: false,
+        signed: true,
         code,
-        reason,
-        signature_valid: true,
-        ed25519: verification.checks?.ed25519 === true,
-        ml_dsa_65: verification.checks?.mldsa65 === true,
-      },
+        error: reason,
+        offline_verification: {
+          ok: false,
+          code,
+          reason,
+          signature_valid: true,
+          ed25519: verification.checks?.ed25519 === true,
+          ml_dsa_65: verification.checks?.mldsa65 === true,
+        },
+      });
+
+      const schemaError = domainSchemaRefusal(res.data.receipt);
+      if (schemaError) return refuseAuthentic(schemaError.code, schemaError.reason);
+
+      const bindingError = typeof validateBinding === 'function' ? validateBinding(res.data.receipt, res.http_status, tenant) : null;
+      if (bindingError) return refuseAuthentic('receipt_binding_mismatch', bindingError);
+
+      const artifacts = verifyArtifacts ? verifyArtifacts(res.data.receipt, res.data) : null;
+      if (artifacts && !artifacts.ok) return refuseAuthentic(artifacts.code, artifacts.reason);
+
+      // For signed 422 TFPAK refusals, the cryptographic receipt itself may verify ok === true
+      // while the pack acceptance verdict is false (http_status === 422). Surface both cleanly!
+      const ok = signedRefusal ? false : Boolean(res.ok);
+
+      return {
+        ok,
+        http_status: res.http_status,
+        signed: true,
+        ...(signedRefusal ? { signed_refusal: true } : {}),
+        offline_verification: verification,
+        // The envelope is unsigned, so its key_id is repeated only when it can be one.
+        ...(isLowerHex(expectedKeyId, 64) ? { key_id: expectedKeyId } : {}),
+        receipt: res.data.receipt,
+        // Only an artifact that matched its signed digest is ever returned.
+        ...(artifacts ? { artifact_verification: artifacts } : {}),
+        ...Object.fromEntries((artifacts?.checked ?? []).map((field) => [field, res.data[field]])),
+      };
     });
-
-    const bindingError = typeof validateBinding === 'function' ? validateBinding(res.data.receipt, res.http_status) : null;
-    if (bindingError) return refuseAuthentic('receipt_binding_mismatch', bindingError);
-
-    const artifacts = verifyArtifacts ? verifyArtifacts(res.data.receipt, res.data) : null;
-    if (artifacts && !artifacts.ok) return refuseAuthentic(artifacts.code, artifacts.reason);
-
-    // For signed 422 TFPAK refusals, the cryptographic receipt itself may verify ok === true
-    // while the pack acceptance verdict is false (http_status === 422). Surface both cleanly!
-    const ok = signedRefusal ? false : Boolean(res.ok);
-
-    return {
-      ok,
-      http_status: res.http_status,
-      signed: true,
-      ...(signedRefusal ? { signed_refusal: true } : {}),
-      offline_verification: verification,
-      // The envelope is unsigned, so its key_id is repeated only when it can be one.
-      ...(isLowerHex(expectedKeyId, 64) ? { key_id: expectedKeyId } : {}),
-      receipt: res.data.receipt,
-      // Only an artifact that matched its signed digest is ever returned.
-      ...(artifacts ? { artifact_verification: artifacts } : {}),
-      ...Object.fromEntries((artifacts?.checked ?? []).map((field) => [field, res.data[field]])),
-    };
   }
 
   async verifyBom(documentOrRawJson) {
@@ -3299,6 +4149,7 @@ export class PresencisApiClient {
 
     return this._callSignedEndpoint('POST', '/v1/verify/bom', {
       body: bodyTextToSend,
+      bindBytes: isInventory,
       authMode: 'optional',
       maxRequestBytes: MAX_STANDARD_BODY_BYTES,
       keyIdPolicy: 'body',
@@ -3598,53 +4449,56 @@ export class PresencisApiClient {
       return { ok: false, http_status: 0, code: 'invalid_argument', error: 'expected_prev_sha256 must be null or a 64-character lowercase hex digest.' };
     }
     const qs = after > 0 ? `?after=${after}` : '';
-    const res = await this._requestJson('GET', `/v1/mandates/${encodeURIComponent(validId)}/tape${qs}`, {
-      authMode: 'required',
-    });
-    if (!res.ok) {
-      if (res.http_status === 0 || res.code) return res;
-      return unsignedApiError(res);
-    }
-
-    const envelopeRefusal = tapeEnvelopeRefusal(res, MANDATE_TAPE_FIELDS);
-    if (envelopeRefusal) return envelopeRefusal;
-
-    const keysRes = await this.getKeysDocument({ forceRefresh: false });
-    if (!keysRes.ok) {
-      return {
-        ok: false,
-        http_status: res.http_status,
-        signed: false,
-        code: keysRes.code,
-        error: keysRes.error,
-      };
-    }
-
-    const opts = {
-      mandateId: validId,
-      after,
-      expectedPrevSha256: expected_prev_sha256,
-      genesisAnchored: genesis_anchored,
-      nextAfter: res.data.next_after,
-    };
-    let verification = await verifyApiTape(res.data.tape, res.data.key_ids, keysRes.keys_document, opts);
-    if (!verification.ok && verification.code === 'unknown_key_id' && keysRes.cached) {
-      const refreshed = await this.getKeysDocument({ forceRefresh: true });
-      if (refreshed.ok) {
-        verification = await verifyApiTape(res.data.tape, res.data.key_ids, refreshed.keys_document, opts);
+    const path = `/v1/mandates/${encodeURIComponent(validId)}/tape${qs}`;
+    return executeSubmission(this, { method: 'GET', path, authMode: 'required' }, async (submission) => {
+      const res = await this._requestJson('GET', path, {
+        authMode: 'required', submission,
+      });
+      if (!res.ok) {
+        if (res.http_status === 0 || res.code) return res;
+        return unsignedApiError(res, submission);
       }
-    }
-    if (!verification.ok) return unverifiedRefusal(res.http_status, verification);
 
-    return {
-      ok: true,
-      http_status: res.http_status,
-      signed: true,
-      offline_verification: verification,
-      tape: res.data.tape,
-      key_ids: res.data.key_ids,
-      next_after: res.data.next_after,
-    };
+      const envelopeRefusal = tapeEnvelopeRefusal(res, MANDATE_TAPE_FIELDS);
+      if (envelopeRefusal) return envelopeRefusal;
+
+      const keysRes = await this.getKeysDocument({ forceRefresh: false });
+      if (!keysRes.ok) {
+        return {
+          ok: false,
+          http_status: res.http_status,
+          signed: false,
+          code: keysRes.code,
+          error: keysRes.error,
+        };
+      }
+
+      const opts = {
+        mandateId: validId,
+        after,
+        expectedPrevSha256: expected_prev_sha256,
+        genesisAnchored: genesis_anchored,
+        nextAfter: res.data.next_after,
+      };
+      let verification = await verifyApiTape(res.data.tape, res.data.key_ids, keysRes.keys_document, opts);
+      if (!verification.ok && verification.code === 'unknown_key_id' && keysRes.cached) {
+        const refreshed = await this.getKeysDocument({ forceRefresh: true });
+        if (refreshed.ok) {
+          verification = await verifyApiTape(res.data.tape, res.data.key_ids, refreshed.keys_document, opts);
+        }
+      }
+      if (!verification.ok) return unverifiedRefusal(res.http_status, verification);
+
+      return {
+        ok: true,
+        http_status: res.http_status,
+        signed: true,
+        offline_verification: verification,
+        tape: res.data.tape,
+        key_ids: res.data.key_ids,
+        next_after: res.data.next_after,
+      };
+    });
   }
 
   async signRelease(document) {
@@ -3806,12 +4660,14 @@ export class PresencisApiClient {
   async _fetchSequentialTape(urlPath, {
     idField,
     expectedId,
+    expectedTenantId,
     expectedKinds,
     genesisKind,
     subsequentKind,
     after = 0,
     expected_prev_sha256 = null,
     genesis_anchored = after === 0,
+    domain = false,
   }) {
     if (!Number.isSafeInteger(after) || after < 0) {
       return { ok: false, http_status: 0, code: 'invalid_argument', error: 'after must be a non-negative safe integer.' };
@@ -3819,45 +4675,66 @@ export class PresencisApiClient {
     if (expected_prev_sha256 !== null && !isLowerHex(expected_prev_sha256, 64)) {
       return { ok: false, http_status: 0, code: 'invalid_argument', error: 'expected_prev_sha256 must be null or 64-character lowercase hex.' };
     }
+    if (domain && typeof genesis_anchored !== 'boolean') return invalidLedgerArgument('genesis_anchored must be a boolean.');
+    if (domain && after > 0 && expected_prev_sha256 === null) {
+      return { ok: false, http_status: 0, code: 'invalid_argument', error: 'A ledger continuation requires a predecessor digest.' };
+    }
     const qs = after > 0 ? `?after=${after}` : '';
-    const res = await this._requestJson('GET', `${urlPath}${qs}`, { authMode: 'required' });
-    if (!res.ok) {
-      if (res.http_status === 0 || res.code) return res;
-      return unsignedApiError(res);
-    }
-    const envelopeRefusal = tapeEnvelopeRefusal(res, SEQUENTIAL_TAPE_FIELDS);
-    if (envelopeRefusal) return envelopeRefusal;
-    const keysRes = await this.getKeysDocument({ forceRefresh: false });
-    if (!keysRes.ok) {
-      return { ok: false, http_status: res.http_status, signed: false, code: keysRes.code, error: keysRes.error };
-    }
-    const opts = {
-      idField,
-      expectedId,
-      expectedKinds,
-      genesisKind,
-      subsequentKind,
-      after,
-      expectedPrevSha256: expected_prev_sha256,
-      genesisAnchored: genesis_anchored,
-      nextAfter: res.data.next_after,
-    };
-    let verification = await verifySequentialTape(res.data.tape, keysRes.keys_document, opts);
-    if (!verification.ok && verification.code === 'unknown_key_id' && keysRes.cached) {
-      const refreshed = await this.getKeysDocument({ forceRefresh: true });
-      if (refreshed.ok) {
-        verification = await verifySequentialTape(res.data.tape, refreshed.keys_document, opts);
+    const path = `${urlPath}${qs}`;
+    const resolveTenant = domain ? () => domainLedgerTenant(this, expectedTenantId) : undefined;
+    return executeSubmission(this, { method: 'GET', path, authMode: 'required', expectedTenantId: domain ? expectedTenantId : undefined,
+      resolveTenant }, async (submission, tenant) => {
+      const res = await this._requestJson('GET', path, { authMode: 'required', submission });
+      if (!res.ok) {
+        if (res.http_status === 0 || res.code) return res;
+        return unsignedApiError(res, submission);
       }
-    }
-    if (!verification.ok) return unverifiedRefusal(res.http_status, verification);
-    return {
-      ok: true,
-      http_status: res.http_status,
-      signed: true,
-      offline_verification: verification,
-      tape: res.data.tape,
-      next_after: res.data.next_after,
-    };
+      if (domain && Object.hasOwn(res.data ?? {}, 'checkpoint')) {
+        const { tape, checkpoint } = res.data;
+        if (Object.keys(res.data).length !== 2 || !Array.isArray(tape) || checkpoint !== (after === 0 ? null : expected_prev_sha256)) {
+          return { ok: false, http_status: res.http_status, signed: false, code: 'invalid_tape_envelope',
+            error: 'Ledger tape checkpoint disagrees with the requested predecessor.' };
+        }
+        res.data = { tape, next_after: tape.length === 50 ? after + 50 : null };
+      }
+      const envelopeRefusal = tapeEnvelopeRefusal(res, SEQUENTIAL_TAPE_FIELDS);
+      if (envelopeRefusal) return envelopeRefusal;
+      const keysRes = await this.getKeysDocument({ forceRefresh: false });
+      if (!keysRes.ok) {
+        return { ok: false, http_status: res.http_status, signed: false, code: keysRes.code, error: keysRes.error };
+      }
+      const opts = {
+        idField,
+        expectedId,
+        expectedTenantId: tenant?.tenant_id ?? expectedTenantId,
+        expectedKinds,
+        genesisKind,
+        subsequentKind,
+        after,
+        expectedPrevSha256: expected_prev_sha256,
+        genesisAnchored: genesis_anchored,
+        nextAfter: res.data.next_after,
+      };
+      let verification = await verifySequentialTape(res.data.tape, keysRes.keys_document, opts);
+      if (!verification.ok && verification.code === 'unknown_key_id' && keysRes.cached) {
+        const refreshed = await this.getKeysDocument({ forceRefresh: true });
+        if (refreshed.ok) {
+          verification = await verifySequentialTape(res.data.tape, refreshed.keys_document, opts);
+        }
+      }
+      if (!verification.ok) return unverifiedRefusal(res.http_status, verification);
+      if (domain && res.data.tape.some(receipt => !isKeyedLedgerGrade(receipt))) {
+        return unverifiedRefusal(res.http_status, { code: 'receipt_grade_contradiction', reason: 'Expected a keyed ledger receipt.' });
+      }
+      return {
+        ok: true,
+        http_status: res.http_status,
+        signed: true,
+        offline_verification: verification,
+        tape: res.data.tape,
+        next_after: res.data.next_after,
+      };
+    });
   }
 
   async provenanceTape(chainId, opts = {}) {
@@ -4030,7 +4907,23 @@ export class PresencisApiClient {
   // Submit one write to a sequential ledger and bind the signed receipt to the request: kind, ledger
   // identifier, canonical document digest, echoed members, and position (opensLedger: true requires
   // seq 1, false requires a later entry, null accepts either). tool names the exact-integer policy of the write, if it has one.
-  async _ledgerWrite(urlPath, document, { kind, idField, expectedId, echoedFields, opensLedger = null, tool = null }) {
+  async _ledgerWrite(urlPath, document, { kind, idField, expectedId, echoedFields, opensLedger = null, tool = null, operation = null, binding, expectedTenantId }) {
+    if (operation) {
+      const { body, refusalFor } = binding;
+      return this._callSignedEndpoint('POST', urlPath, {
+        body, authMode: 'required', verifyArtifacts: verifyReceiptArtifacts, expectedTenantId,
+        resolveTenant: () => domainLedgerTenant(this, expectedTenantId),
+        exactNumbers: Boolean(operation.responseExactNumbers),
+        receiptExactNumbers: Boolean(operation.receiptExactNumbers),
+        validateBinding(receipt, _status, tenant) {
+          const position = opensLedger === null || (receipt.seq === 1) === opensLedger;
+          const linked = !Object.hasOwn(document, 'previous_sha256') || document.previous_sha256 === receipt.chain_prev_sha256;
+          const seq = !Object.hasOwn(document, 'seq') || document.seq === receipt.seq;
+          return position && linked && seq && !domainLedgerRefusal(receipt, kind, idField, expectedId, tenant.tenant_id) ?
+            refusalFor(receipt) : 'The signed ledger identity, position or predecessor disagrees with the write.';
+        },
+      });
+    }
     let expectedDocSha;
     try {
       expectedDocSha = documentHash(document);
@@ -4285,6 +5178,8 @@ export class PresencisApiClient {
       maxRequestBytes: MAX_STANDARD_BODY_BYTES,
       maxResponseBytes,
       keyIdPolicy: 'body',
+      exactNumbers: Boolean(operation.responseExactNumbers),
+      receiptExactNumbers: Boolean(operation.receiptExactNumbers),
       validateBinding: refusalFor,
       verifyArtifacts: (receipt, response) => verifyReceiptArtifacts(receipt, response, { requested }),
     });
@@ -4532,6 +5427,93 @@ export class PresencisApiClient {
   // An evidence artifact for the stated coverage, never a certification.
   async assembleBoardPack(payload) {
     return this._compute('assembleBoardPack', payload);
+  }
+
+  async verifySnomedSubsumption(payload) {
+    return this._compute('verifySnomedSubsumption', payload);
+  }
+}
+
+const isKeyedLedgerGrade = receipt => ['licensed_tier1', 'test_billing_sandbox'].includes(receipt.attestation_tier);
+
+function domainLedgerRefusal(receipt, kind, idField, expectedId, expectedTenantId) {
+  return ledgerReceiptError(receipt, { kind, idField, expectedId }) || foreignLedgerIdField(receipt, idField) ||
+    receipt.tenant_id !== expectedTenantId ||
+    !isKeyedLedgerGrade(receipt);
+}
+
+function invalidLedgerArgument(error) {
+  return { ok: false, http_status: 0, code: 'invalid_argument', error };
+}
+
+// The caller may pin its tenant. Otherwise ask the authenticated account endpoint before using the ledger.
+async function domainLedgerTenant(client, expectedTenantId) {
+  if (expectedTenantId === undefined) return client.whoami();
+  return WHOAMI_FIELDS.tenant_id(expectedTenantId) ?
+    { ok: true, tenant_id: expectedTenantId } : invalidLedgerArgument('Invalid expectedTenantId.');
+}
+
+function installDomainMethod(op, implementation) {
+  assertClientMethod(PresencisApiClient.prototype, op.method, (_ok, field, reason) => {
+    throw new TypeError(`Domain registry: ${op.lane}/${op.api} ${field}: ${reason}`);
+  });
+  Object.defineProperty(PresencisApiClient.prototype, op.method, {
+    value: implementation,
+    enumerable: false,
+    writable: false,
+    configurable: false,
+  });
+}
+
+for (const op of DOMAIN_COMPUTE_OPERATIONS) {
+  installDomainMethod(op, async function (payload) { return this._compute(op.method, payload); });
+}
+
+for (const { prefix, idField, writes, reads, sequence } of DOMAIN_LEDGERS) {
+  const memberPath = (id, action) => `${prefix}/${encodeURIComponent(id)}/${action}`;
+  for (const op of writes) {
+    installDomainMethod(op, async function (first, second, third) {
+      const root = op.location === 'root';
+      const binding = requestBinding(op, root ? first : second);
+      if (binding.error !== null) return invalidLedgerArgument(binding.error);
+      const { document } = binding;
+      const options = (root ? second : third) ?? {};
+      if (!isPlainObject(options)) return invalidLedgerArgument('Ledger options must be an object.');
+      if ((!root && Object.hasOwn(document, idField)) ||
+          foreignLedgerIdField(document, idField)) return invalidLedgerArgument('Invalid ledger write document or identifier.');
+      let id;
+      try { id = validateStrictPathParam(root ? document[idField] : first, idField); }
+      catch (err) { return invalidLedgerArgument(err.message); }
+      return this._ledgerWrite(root ? prefix : memberPath(id, op.action), document, {
+        kind: op.kind, idField, expectedId: id, operation: op, binding, expectedTenantId: options.expectedTenantId,
+        opensLedger: root ? true : (sequence.allowedGenesisKinds.includes(op.kind) ? null : false),
+      });
+    });
+  }
+  for (const op of reads) {
+    installDomainMethod(op, async function (value, options = {}) {
+      let id;
+      try { id = validateStrictPathParam(value, idField); }
+      catch (err) { return invalidLedgerArgument(err.message); }
+      const path = memberPath(id, op.action);
+      if (!isPlainObject(options)) return invalidLedgerArgument('Ledger options must be an object.');
+      if (op.action === 'tape') {
+        return this._fetchSequentialTape(path, {
+          after: options.after, expected_prev_sha256: options.expected_prev_sha256, genesis_anchored: options.genesis_anchored,
+          idField, expectedId: id, expectedTenantId: options.expectedTenantId, domain: true,
+        });
+      }
+      return this._callSignedEndpoint('GET', path, {
+        authMode: 'required', expectedTenantId: options.expectedTenantId,
+        resolveTenant: () => domainLedgerTenant(this, options.expectedTenantId),
+        validateBinding(receipt, _status, tenant) {
+          const allowed = receipt.seq === 1 ? sequence.allowedGenesisKinds : sequence.allowedSubsequentKinds;
+          return allowed.includes(receipt.kind) && !domainLedgerRefusal(receipt, receipt.kind, idField, id, tenant.tenant_id) ?
+            null : 'The signed ledger head has an inconsistent identity or position.';
+        },
+        verifyArtifacts: verifyReceiptArtifacts,
+      });
+    });
   }
 }
 

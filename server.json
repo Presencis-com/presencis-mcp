@@ -2,8 +2,8 @@
   "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
   "name": "dev.presencis/verification",
   "title": "Presencis Global API Platform",
-  "description": "57 live Verification & Compute APIs, 85 MCP tools, offline Ed25519 + ML-DSA-65 WASM verification.",
-  "version": "0.10.1",
+  "description": "92 APIs via compact HTTP. npm stdio offers 120 tools and offline Ed25519 + ML-DSA-65 verification.",
+  "version": "1.0.0",
   "websiteUrl": "https://presencis.dev/apis/",
   "repository": {
     "url": "https://github.com/Presencis-com/presencis-mcp",
@@ -14,7 +14,7 @@
       "registryType": "npm",
       "registryBaseUrl": "https://registry.npmjs.org",
       "identifier": "@presencis/mcp",
-      "version": "0.10.1",
+      "version": "1.0.0",
       "runtimeHint": "npx",
       "transport": {
         "type": "stdio"
@@ -28,6 +28,12 @@
           "format": "string"
         }
       ]
+    }
+  ],
+  "remotes": [
+    {
+      "type": "streamable-http",
+      "url": "https://api.presencis.dev/mcp"
     }
   ]
 }

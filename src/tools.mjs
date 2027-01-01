@@ -1,6 +1,12 @@
 // MCP tool, resource, and prompt definitions and dispatchers for @presencis/mcp.
 
-import { COMPUTE_API_SLUGS, LIVE_APIS, SCHEMA_SLUGS, bindingArgumentRefusal, savedRequestBinding } from './client.mjs';
+import { DOMAIN_COMPUTE_OPERATIONS, DOMAIN_OPERATIONS,
+  DOMAIN_TAPE_LEDGERS } from './domains/index.mjs';
+import { embedSchema, immutableJson } from './domains/registry.mjs';
+import {
+  COMPUTE_API_SLUGS, LIVE_APIS, OPERATION_CATALOG, SCHEMA_SLUGS, bindingArgumentRefusal, deriveClientView, getClientAgentOptions,
+  readExpectedDocument, savedReceiptNumberRefusal, savedRequestBinding,
+} from './client.mjs';
 import { COMPUTE_DOCUMENT_SCHEMAS } from './compute-schemas.mjs';
 import {
   MAX_MCP_OFFLINE_TFPAK_BYTES,
@@ -48,21 +54,48 @@ function ledgerTapeSchema(idField) {
 
 // A stateless compute tool: one request document in, one dual-signed receipt out. The commerce and agent tools publish the
 // whole contract of that document, member by member. The text describes it for a reader.
-function computeTool(name, description, documentDescription) {
+function computeTool(name, description, documentDescription, domainSchema) {
+  const schema = domainSchema ? embedSchema(domainSchema, '/properties/document') :
+    COMPUTE_DOCUMENT_SCHEMAS[name] ?? { type: 'object' };
   return {
     name,
     description: `${description} Public sandbox or PRESENCIS_API_KEY. Receipt verified offline in WASM.`,
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
     inputSchema: {
       type: 'object',
-      properties: { document: { ...(COMPUTE_DOCUMENT_SCHEMAS[name] ?? { type: 'object' }), description: documentDescription } },
+      properties: { document: { ...schema, description: documentDescription } },
       required: ['document'],
       additionalProperties: false,
     },
   };
 }
 
-export const TOOLS = Object.freeze([
+const domainTapeFields = Object.freeze(Object.fromEntries(DOMAIN_TAPE_LEDGERS.map(plugin => [plugin.idField, STRICT_ID_SCHEMA])));
+const domainArtifactFields = Object.fromEntries(DOMAIN_COMPUTE_OPERATIONS.flatMap(op =>
+  (op.verifier.artifacts ?? []).flatMap(rule => Object.entries(rule.fields).map(([field, schema]) => [
+    field, embedSchema(schema, `/properties/artifacts/properties/${field}`),
+  ]))));
+
+function domainLedgerTool(op) {
+  const write = op.location !== undefined;
+  const member = op.location !== 'root';
+  const tape = op.action === 'tape';
+  const inputSchema = tape ? ledgerTapeSchema(op.idField) : {
+    type: 'object',
+    properties: {
+      ...(member && { [op.idField]: STRICT_ID_SCHEMA }),
+      ...(write && { document: { ...embedSchema(op.documentSchema, '/properties/document'), description: op.documentDescription } }),
+    },
+    required: [...(member ? [op.idField] : []), ...(write ? ['document'] : [])],
+    additionalProperties: false,
+  };
+  return { name: op.tool, description: `${op.toolDescription} Requires Licensed Tier-1 PRESENCIS_API_KEY.`,
+    annotations: { readOnlyHint: !write, destructiveHint: false, idempotentHint: true, openWorldHint: true }, inputSchema };
+}
+
+export const DOMAIN_TOOLS = immutableJson(DOMAIN_OPERATIONS.map(op => op.idField ? domainLedgerTool(op) :
+  computeTool(op.tool, op.toolDescription, op.documentDescription, op.documentSchema)));
+export const CORE_TOOLS = immutableJson([
   {
     name: 'list_apis',
     description: 'List all live Presencis Verification & Compute APIs, endpoints, authentication tiers, offline verification tools, and discovery URLs without making a network request.',
@@ -248,7 +281,7 @@ export const TOOLS = Object.freeze([
       additionalProperties: false,
     },
   },
-  {
+  immutableJson({
     name: 'verify_receipt_offline',
     description: 'Verify a saved Presencis Verification API response completely offline: checks RFC 8785 JCS SHA-256 and key validity windows locally in JS/Node crypto and verifies Ed25519 + FIPS 204 ML-DSA-65 signatures inside the pinned 128 KB WebAssembly core. By default the response must be complete: pass in artifacts everything that was returned beside the receipt, and each member is checked against its signed digest. A receipt whose mandatory artifact is absent is refused with missing_required_artifact, which names it. A receipt that breaks a fixed statement of its kind, such as an AI proposal receipt without authoritative: false or a payee receipt without payment_initiated: false, or whose verdict contradicts its own counts or reasons, is refused with receipt_invariant_violated either way, and one without a well-formed digest of what was issued with it, such as review_envelope_sha256, cbom_sha256 or redacted_payloads_sha256, is refused with invalid_artifact_commitment either way. A commerce or agent receipt whose attestation_tier and production_audit_eligible are missing or contradict each other is refused with receipt_grade_contradiction. Set receipt_only: true to check the receipt alone. A passing result states which was done: verification_scope is complete_response with artifacts_checked: true, or receipt_only with artifacts_checked: false. A receipt alone never shows which request it answers. To check that, pass the API slug in expected_operation and the original request in expected_document: the receipt is then held to its request digest, kind, schema, and every member that the request settles, exactly as a live answer is, and one that disagrees is refused with receipt_binding_mismatch. request_binding_checked is true only when that was done, and false when no request was supplied or the one supplied cannot be used, such as one with a number that would have to be rounded. Zero network egress unless fetch_keys is explicitly set to true.',
     annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: false },
@@ -293,7 +326,7 @@ export const TOOLS = Object.freeze([
       required: ['receipt'],
       additionalProperties: false,
     },
-  },
+  }),
   {
     name: 'verify_tape_offline',
     description: 'Verify a saved spend-mandate, provenance, privacy-budget, procurement, policy-baseline, commerce-clearing, or custody-ceremony audit tape page (up to 50 receipts) completely offline: checks RFC 8785 JCS SHA-256, monotonic sequence and chain_prev_sha256 continuity, provenance canonical leaf digests, creation-first receipt order, single-ledger identity, and every Ed25519 + ML-DSA-65 signature in the pinned 128 KB WebAssembly core. Supply exactly one of mandate_id (+ key_ids), chain_id, budget_id, ledger_id, baseline_id, clearing_id, or ceremony_id. Supply expected_head (the trusted head receipt) to assert complete_ledger against a trusted terminal checkpoint; otherwise reports page/prefix continuity only. Zero network egress unless fetch_keys is explicitly set to true.',
@@ -858,7 +891,36 @@ export const TOOLS = Object.freeze([
     'Assemble a sealed or provisional board assurance pack for one calendar month from clause observations, fleet coverage, and negative-space declarations, via POST /v1/governance/board-assurance. Read verdict (evidenced_within_stated_coverage, provisional_within_stated_coverage, gaps_or_blind_spots_recorded, or refuse_incomplete_evidence), sealed, clauses, coverage, and finding_codes. A green mark over an incomplete denominator is refused and counted as rejected_evidenced in clause_summary, a refused pack carries a refused footer and is never sealed, the current month stays provisional, and the pack is an evidence artifact for the stated coverage, never a certification.',
     'Pack request ({ organisation_id, period (YYYY-MM, not after the month of evaluated_at), evaluated_at (not later than the time the API receives the request), audience_tier: board|reviewer|developer, coverage: { assessed_hosts, total_fleet_hosts, going_dark_hosts, blind_spots: [{ scope, reason }] }, clause_observations: [{ clause_id, framework_id, status: evidenced|partially_evidenced|not_assessed|gap_observed, observed_units, total_units, not_assessed_reason? }] (1..64), negative_space_declarations: [{ constraint_id, category, statement, backing_reference?, theorem_ref? }] (at most 64) }). Every number must be an exact integer.',
   ),
+  computeTool(
+    'verify_snomed_subsumption',
+    'Verify active IS-A ancestry via POST /v1/clinical/snomed-subsumption. Decision support only. This is Tier A interoperability verification over the submitted SNOMED CT slice only (Bring Your Own Snapshot, BYOS) and never replaces licensed clinical judgement. No medical-device or SaMD use. Presencis bundles no SNOMED CT release. The receipt returns only the SHA-256 digest of licence_ref. Read verdict: subsumed, not_subsumed, refuse_snapshot_digest_mismatch, refuse_invalid_hierarchy, refuse_unmapped_concept, or refuse_inactive_concept. not_subsumed means no active IS-A path exists in the submitted slice.',
+    'Supply exactly one snapshot: concept_graph (concept identifiers, active flags and parents) or rf2_snapshot (concepts_tsv and relationships_tsv with an optional characteristic_type_id). Use non-personal query, edition and licence references. No PII or PHI. You may pin the snapshot with expected_snapshot_sha256.',
+  ),
 ]);
+
+function withDomainSelectors(tool) {
+  const { name, description, inputSchema } = tool;
+  const props = inputSchema.properties;
+  if (name === 'verify_receipt_offline' && Object.keys(domainArtifactFields).length) {
+    const { artifacts } = props;
+    const properties = { ...props, artifacts: { ...artifacts, properties: { ...artifacts.properties, ...domainArtifactFields } } };
+    return immutableJson({ ...tool, inputSchema: { ...inputSchema, properties } });
+  }
+  if (name !== 'verify_tape_offline' || !DOMAIN_TAPE_LEDGERS.length) return tool;
+  const { ledger_type, expected_head } = props;
+  const properties = {
+    ...props,
+    ...domainTapeFields,
+    ledger_type: { ...ledger_type, enum: [...ledger_type.enum, ...DOMAIN_TAPE_LEDGERS.map(p => p.api)] },
+    expected_head: { ...expected_head, properties: { ...expected_head.properties, ...domainTapeFields } },
+  };
+  return immutableJson({ ...tool, inputSchema: { ...inputSchema, properties },
+    description: description + ' Registered ledger identifiers: ' + Object.keys(domainTapeFields).join(', ') + '.' });
+}
+
+export const TOOLS = immutableJson([...CORE_TOOLS.map(withDomainSelectors), ...DOMAIN_TOOLS]);
+const DOMAIN_TOOL_OPERATIONS = new Map(DOMAIN_OPERATIONS
+  .map(op => [op.tool, op]));
 
 // Ledger identifiers accepted by verify_tape_offline, with the ledger_type each one implies.
 const OFFLINE_TAPE_LEDGERS = Object.freeze([
@@ -869,6 +931,7 @@ const OFFLINE_TAPE_LEDGERS = Object.freeze([
   ['baseline_id', 'policy_drift'],
   ['clearing_id', 'vcg_tax'],
   ['ceremony_id', 'threshold_custody'],
+  ...DOMAIN_TAPE_LEDGERS.map(plugin => Object.freeze([plugin.idField, plugin.api])),
 ]);
 
 // Options are forwarded untouched: the client fills in omitted ones and refuses an explicit null cursor.
@@ -893,7 +956,7 @@ const SCHEMA_RESOURCE_META = Object.freeze({
   'metered-receipt': ['Metered Receipt 1.0 Draft 2020-12 Schema', 'JSON Schema for Presencis Metered Receipt 1.0 (presencis-metered-receipt-v1) non-custodial spend receipts.'],
 });
 
-export const RESOURCES = Object.freeze([
+export const RESOURCES = immutableJson([
   {
     uri: 'presencis://apis',
     name: 'Presencis Verification & Compute APIs Catalog',
@@ -920,7 +983,7 @@ export const RESOURCES = Object.freeze([
   })),
 ]);
 
-export const PROMPTS = Object.freeze([
+export const PROMPTS = immutableJson([
   {
     name: 'integrate_bom_ci',
     description: 'Generate a CI/CD step that validates an AI-BOM, CBOM, VSBOM, CycloneDX, or SPDX file via api.presencis.dev and verifies the Ed25519 + ML-DSA-65 receipt offline.',
@@ -1036,7 +1099,7 @@ function validatePromptArg(raw, label, fallback, allowedSet = null) {
   return { ok: true, value: trimmed };
 }
 
-export function getPrompt(name, args = {}) {
+export function getPrompt(name, args = {}, { scoped = false } = {}) {
   const prompt = PROMPT_MAP.get(name);
   if (!prompt) {
     return { ok: false, code: -32602, message: `Unknown prompt: ${name}` };
@@ -1070,10 +1133,11 @@ export function getPrompt(name, args = {}) {
           text: [
             `Integrate Presencis BOM verification into a ${platform.value} pipeline for ${bomPath.value}.`,
             'Follow these steps using the connected presencis MCP server:',
-            '1. Read presencis://openapi and the relevant presencis://schemas/{ai-bom,cbom,vsbom,living-vsbom,bom-composition} resource.',
+            scoped ? '1. Use list_apis with operation verify_bom and read the relevant schema resource.'
+              : '1. Read presencis://openapi and the relevant presencis://schemas/{ai-bom,cbom,vsbom,living-vsbom,bom-composition} resource.',
             '2. Verify the target BOM file using verify_bom (pass raw_json when validating CycloneDX or SPDX files so exact file bytes bind the inventory Merkle root).',
             '3. Generate a pipeline job that runs "npx -y @presencis/mcp verify-bom <path>" (or preinstalled "presencis-mcp verify-bom <path>"), saves the dual-signed Ed25519 + ML-DSA-65 receipt as a build artifact, and fails the pipeline if exit code != 0.',
-            '4. Keep PRESENCIS_API_KEY strictly in CI secrets (optional for public sandbox; a key is metered by its own allowance instead of the anonymous 25 attempted calls a day, and is required for Living VSBOM ratchet appends via ratchet-append).',
+            '4. Keep PRESENCIS_API_KEY strictly in CI secrets (optional for public sandbox; a key is metered by its own allowance instead of the anonymous 100 attempted calls a day, and is required for Living VSBOM ratchet appends via ratchet-append).',
           ].join('\n'),
         },
       }],
@@ -1103,7 +1167,8 @@ export function getPrompt(name, args = {}) {
           text: [
             `Build a ${lang.value} integration for the Presencis Non-Custodial Spend Mandate API (${currency.value}, integer minor units only).`,
             'Follow these steps using the connected presencis MCP server:',
-            '1. Read presencis://openapi and presencis://schemas/metered-receipt to inspect exact request and receipt schemas.',
+            scoped ? '1. Use list_apis with each mandate operation and read presencis://schemas/metered-receipt.'
+              : '1. Read presencis://openapi and presencis://schemas/metered-receipt to inspect exact request and receipt schemas.',
             '2. Implement the fail-closed reservation lifecycle: mandate_open (non_custodial: true, integer cap_minor_units) -> mandate_reserve (worst_case_minor_units before dispatching paid work) -> mandate_settle (actual_minor_units on completion) or mandate_abort (on failure) -> optional mandate_refund.',
             '3. Read PRESENCIS_API_KEY strictly from the environment (Licensed Tier-1 key); never hardcode or log it.',
             '4. Fetch audit pages via HTTP GET /v1/mandates/{id}/tape?after=0 (the HTTP endpoint accepts only the after cursor query parameter), following next_after until null.',
@@ -1159,7 +1224,8 @@ export function getPrompt(name, args = {}) {
           text: [
             `Build a debit-before-release Renyi-DP privacy budget workflow for "${budgetId.value}" using mechanism "${mechanism.value}".`,
             'Follow these steps using the connected presencis MCP server:',
-            '1. Read presencis://openapi to inspect /v1/privacy/budgets, /v1/privacy/budgets/{budget_id}/charge, and /v1/privacy/budgets/{budget_id}/tape.',
+            scoped ? '1. Use list_apis with privacy_create_budget, privacy_charge, or privacy_tape for the exact request schema.'
+              : '1. Read presencis://openapi to inspect /v1/privacy/budgets, /v1/privacy/budgets/{budget_id}/charge, and /v1/privacy/budgets/{budget_id}/tape.',
             '2. Open the immutable budget once via privacy_create_budget with explicit epsilon_max and delta_max.',
             '3. Ensure neighboring query answers differ on an integer lattice and draw fresh independent discrete noise per release; before releasing any aggregate, call privacy_charge with a unique operation_id and exact integer rational noise multiplier (sigma_num / sigma_den) plus sensitivity, abort data release on HTTP 409 privacy_budget_exhausted, and never emit fresh noisy output on idempotent retries.',
             '4. Fetch pages via privacy_tape, archive the saved tape and trusted terminal head receipt, and verify offline with zero network egress via verify_tape_offline (passing budget_id and expected_head) or CLI: presencis-mcp verify-tape ./privacy-tape.json --budget <id> --head ./head.json --keys ./keys.json.',
@@ -1172,14 +1238,27 @@ export function getPrompt(name, args = {}) {
   return { ok: false, code: -32602, message: `Unknown prompt: ${name}` };
 }
 
-export async function dispatchTool(client, name, args) {
+export function apiDiscovery(client, view) {
+  const result = client.listApis();
+  if (!Array.isArray(result?.apis)) return result;
+  return {
+    ...result,
+    apis: result.apis.filter(row => !view?.suite || view.catalog.forSuite(view.suite).some(op => op.api === row.slug))
+      .map(row => ({ ...row, credits_by_tool: Object.fromEntries(row.mcp_tools
+        .map(tool => [tool, OPERATION_CATALOG.creditsFor(tool)])) })),
+  };
+}
+
+export async function dispatchTool(client, name, args, {
+  requestText, receiptText, artifactText, idempotencyKey, view, accountSubmission,
+} = {}) {
   const tool = TOOL_MAP.get(name);
   if (!tool) return null;
   const params = args === undefined ? {} : args;
   if (!isPlainObject(params)) {
     return { ok: false, code: 'invalid_argument', error: 'Tool arguments must be a JSON object.' };
   }
-  const allowedKeys = Object.keys(tool.inputSchema?.properties ?? {});
+  const allowedKeys = name === 'list_apis' && view?.suite ? ['operation'] : Object.keys(tool.inputSchema?.properties ?? {});
   if (Object.keys(params).some((k) => !allowedKeys.includes(k))) {
     // Fixed text per tool: a supplied name can itself be a secret, so it is never quoted back.
     return {
@@ -1189,9 +1268,30 @@ export async function dispatchTool(client, name, args) {
     };
   }
 
+  if (idempotencyKey !== undefined) {
+    if (!OPERATION_CATALOG.find(name)) return { ok: false, code: 'invalid_idempotency_key', error: 'A hosted submission is required.' };
+    if (getClientAgentOptions(client) !== undefined) {
+      client = deriveClientView(client, { idempotencyKey });
+    } else {
+      if (typeof client.withIdempotencyKey !== 'function') throw new TypeError('Invalid agent configuration.');
+      client = client.withIdempotencyKey(idempotencyKey);
+    }
+  }
+  if (accountSubmission) {
+    if (getClientAgentOptions(client) !== undefined) {
+      client = deriveClientView(client, { accountSubmission });
+    } else if (typeof client.observedBy === 'function') {
+      client = client.observedBy(undefined, accountSubmission);
+    }
+  }
   switch (name) {
     case 'list_apis':
-      return client.listApis();
+      if (view?.suite && Object.hasOwn(params, 'operation')) {
+        const resolved = view.resolveOperation(params.operation);
+        if (resolved.code) return { ok: false, code: resolved.code };
+        return { ok: true, ...view.describe(resolved.operation, true) };
+      }
+      return apiDiscovery(client, view);
     case 'api_health':
       return client.health();
     case 'whoami':
@@ -1245,11 +1345,38 @@ export async function dispatchTool(client, name, args) {
     case 'mandate_tape':
       return fetchLedgerTape(params, (opts) => client.mandateTape(params.mandate_id, opts));
     case 'verify_receipt_offline': {
+      const numberRefusal = savedReceiptNumberRefusal(params.receipt, params.expected_operation, receiptText, { isArtifact: false });
+      if (numberRefusal !== null) return numberRefusal;
+      // Use the raw request text so its own operation can check number tokens before rounding.
+      if (requestText !== undefined) {
+        const { error } = readExpectedDocument(requestText, params.expected_operation, params.receipt);
+        if (error !== null) return bindingArgumentRefusal(error);
+      }
       // Only an omitted receipt_only means the default. Anything but a real boolean is refused, never coerced.
       if (params.receipt_only !== undefined && typeof params.receipt_only !== 'boolean') {
         return { ok: false, code: 'invalid_argument', error: 'receipt_only must be a boolean.' };
       }
       const receiptOnly = params.receipt_only === true;
+      const hasArtifacts = Object.hasOwn(params, 'artifacts') && params.artifacts !== undefined;
+      if (hasArtifacts && (!isPlainObject(params.artifacts) ||
+          Object.keys(params.artifacts).some((field) => !SIDE_ARTIFACTS.includes(field)))) {
+        return {
+          ok: false,
+          code: 'invalid_argument',
+          error: `artifacts must be an object with members from: ${SIDE_ARTIFACTS.join(', ')}.`,
+        };
+      }
+      if (receiptOnly && hasArtifacts) {
+        return {
+          ok: false,
+          code: 'invalid_argument',
+          error: 'receipt_only: true checks no artifacts. Omit artifacts, or omit receipt_only to have them checked.',
+        };
+      }
+      if (hasArtifacts) {
+        const artifactRefusal = savedReceiptNumberRefusal(params.receipt, params.expected_operation, artifactText, { isArtifact: true });
+        if (artifactRefusal !== null) return artifactRefusal;
+      }
       let keysDoc = params.keys_document;
       if (!keysDoc) {
         if (params.fetch_keys === true) {
@@ -1272,22 +1399,6 @@ export async function dispatchTool(client, name, args) {
           reason: 'event_receipt must be a JSON provenance_event receipt object (omit when not binding an event).',
         };
       }
-      const hasArtifacts = Object.hasOwn(params, 'artifacts') && params.artifacts !== undefined;
-      if (hasArtifacts && (!isPlainObject(params.artifacts) ||
-          Object.keys(params.artifacts).some((field) => !SIDE_ARTIFACTS.includes(field)))) {
-        return {
-          ok: false,
-          code: 'invalid_argument',
-          error: `artifacts must be an object with members from: ${SIDE_ARTIFACTS.join(', ')}.`,
-        };
-      }
-      if (receiptOnly && hasArtifacts) {
-        return {
-          ok: false,
-          code: 'invalid_argument',
-          error: 'receipt_only: true checks no artifacts. Omit artifacts, or omit receipt_only to have them checked.',
-        };
-      }
       const { error: bindingError, binding } = savedRequestBinding(params.receipt, params.expected_operation, params.expected_document);
       if (bindingError !== null) return bindingArgumentRefusal(bindingError);
       const receiptRes = await verifyApiReceipt(params.receipt, keysDoc, {
@@ -1295,13 +1406,15 @@ export async function dispatchTool(client, name, args) {
         keyIdPolicy: params.key_id_policy ?? 'body',
       });
       // Nothing was held to a request yet, whether or not one was supplied.
-      if (!receiptRes.ok) return { ...receiptRes, request_binding_checked: false };
+      if (!receiptRes.ok) {
+        const { code, reason, wasmSha256, checks } = receiptRes;
+        return { ok: false, code, reason, wasmSha256, checks, request_binding_checked: false };
+      }
       const savedRes = verifySavedArtifacts(receiptRes, params.receipt, hasArtifacts ? params.artifacts : {}, { receiptOnly, binding });
       if (!savedRes.ok) return savedRes;
       if (hasEventReceipt) {
         if (params.receipt?.kind !== 'provenance_inclusion_proof') {
           return {
-            ...receiptRes,
             ok: false,
             code: 'incompatible_receipt_kind',
             reason: 'event_receipt binding requires a provenance_inclusion_proof receipt.',
@@ -1310,7 +1423,6 @@ export async function dispatchTool(client, name, args) {
         const evSigRes = await verifyApiReceipt(params.event_receipt, keysDoc, { keyIdPolicy: 'body' });
         if (!evSigRes.ok) {
           return {
-            ...receiptRes,
             ok: false,
             code: evSigRes.code,
             reason: `Expected event receipt failed verification: ${evSigRes.reason}`,
@@ -1319,12 +1431,12 @@ export async function dispatchTool(client, name, args) {
       }
       if (params.receipt?.kind === 'provenance_inclusion_proof') {
         const pathRes = verifyProvenanceProofReceipt(params.receipt, hasEventReceipt ? params.event_receipt : undefined);
-        if (!pathRes.ok) return { ...receiptRes, ok: false, code: pathRes.code, reason: pathRes.reason };
+        if (!pathRes.ok) return { ok: false, code: pathRes.code, reason: pathRes.reason };
         return { ...savedRes, merkle: pathRes };
       }
       if (params.receipt?.kind === 'provenance_event') {
         if (computeProvenanceLeafHash(params.receipt) !== params.receipt.leaf_sha256) {
-          return { ...receiptRes, ok: false, code: 'leaf_hash_mismatch', reason: 'Provenance event receipt leaf_sha256 disagrees with canonical RFC 6962 leaf digest.' };
+          return { ok: false, code: 'leaf_hash_mismatch', reason: 'Provenance event receipt leaf_sha256 disagrees with canonical RFC 6962 leaf digest.' };
         }
       }
       return savedRes;
@@ -1554,19 +1666,27 @@ export async function dispatchTool(client, name, args) {
       return client.reconcileShadowAi(params.document);
     case 'assemble_board_pack':
       return client.assembleBoardPack(params.document);
-    default:
-      return null;
+    case 'verify_snomed_subsumption':
+      return client.verifySnomedSubsumption(params.document);
+    default: {
+      const op = DOMAIN_TOOL_OPERATIONS.get(name);
+      if (!op) return null;
+      if (op.idField === undefined || op.location === 'root') return client[op.method](params.document);
+      const id = params[op.idField];
+      if (op.action === 'tape') return fetchLedgerTape(params, opts => client[op.method](id, opts));
+      return op.location === 'member' ? client[op.method](id, params.document) : client[op.method](id);
+    }
   }
 }
 
-export async function readResource(client, uri) {
+export async function readResource(client, uri, view = undefined) {
   if (uri === 'presencis://apis') {
     return {
       ok: true,
       contents: [{
         uri,
         mimeType: 'application/json',
-        text: JSON.stringify(client.listApis(), null, 2),
+        text: JSON.stringify(apiDiscovery(client, view), null, 2),
       }],
     };
   }

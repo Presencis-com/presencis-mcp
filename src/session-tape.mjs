@@ -9,7 +9,7 @@
 // digest. It does not stop somebody who can rewrite the whole file from chaining it again. Entries that were judged online are
 // stronger: the signed receipt repeats an identifier that commits to the entry, so neither can be moved or changed alone.
 
-import { writesMeet } from './client.mjs';
+import { withOperationAdmission, writesMeet } from './client.mjs';
 import { isSecretText } from './mcp-config.mjs';
 import { IDENTIFIER_RE, REVERSIBILITIES, SECRET_EXPOSED, isToolName } from './shield-rules.mjs';
 import { writeFileAtomic } from './safe-files.mjs';
@@ -360,19 +360,16 @@ export async function planSessionUndo(tape, agentId, { client }) {
   if (isSecretText(agentId)) {
     return undoRefusal('secret_in_agent_id', 'The agent identifier looks like a credential, so it is neither submitted nor repeated here.');
   }
-  let verified = await verifySessionTape(tape);
-  if (verified.code === 'keys_required') {
-    for (const forceRefresh of [false, true]) {
-      const keys = await client.getKeysDocument({ forceRefresh });
-      if (!keys.ok) {
-        return undoRefusal(keys.code ?? 'keys_unavailable', 'The published keys could not be loaded, so the receipts on the tape cannot be verified.');
-      }
-      verified = await verifySessionTape(tape, keys.keys_document);
-      // A key may have been published since the cached document was read.
-      if (verified.code !== 'unknown_key_id' || !keys.cached) break;
-    }
-  }
-  if (!verified.ok) return { ...verified, rollback_executed: false };
+  // Derive from an intact chain so admission can bind the request before reserving credits.
+  const canDerive = chainRefusal(tape) === null && !isSecretText(tape.session_id);
+  const head = canDerive ? tape.head_entry_sha256 : undefined;
+  const derived = canDerive ? deriveUndoRequest(tape, agentId) : null;
+  const result = await withOperationAdmission(client, 'plan_causal_undo',
+    admittedClient => planAdmittedUndo(tape, agentId, admittedClient, { head, derived }), { body: derived?.request });
+  return result.ok ? result : { ...result, rollback_executed: false };
+}
+
+function deriveUndoRequest(tape, agentId) {
   const forwarded = callEntries(tape).filter((entry) => entry.decision === 'allow');
   if (!forwarded.some((entry) => entry.agent_id === agentId)) {
     return undoRefusal('no_actions_for_agent', 'The tape holds no forwarded call of that agent.');
@@ -430,8 +427,29 @@ export async function planSessionUndo(tape, agentId, { client }) {
     written.add(entry);
     return action;
   });
-  const request = { session_id: tape.session_id, target_agent_id: agentId, actions };
-  const response = await client.planCausalUndo(request);
+  return { request: { session_id: tape.session_id, target_agent_id: agentId, actions }, excluded };
+}
+
+async function planAdmittedUndo(tape, agentId, admittedClient, { head, derived }) {
+  let verified = await verifySessionTape(tape);
+  if (verified.code === 'keys_required') {
+    for (const forceRefresh of [false, true]) {
+      const keys = await admittedClient.getKeysDocument({ forceRefresh });
+      if (!keys.ok) {
+        return undoRefusal(keys.code ?? 'keys_unavailable', 'The published keys could not be loaded, so the receipts on the tape cannot be verified.');
+      }
+      verified = await verifySessionTape(tape, keys.keys_document);
+      // A key may have been published since the cached document was read.
+      if (verified.code !== 'unknown_key_id' || !keys.cached) break;
+    }
+  }
+  if (!verified.ok) return { ...verified, rollback_executed: false };
+  if (derived === null || verified.head_entry_sha256 !== head) {
+    return undoRefusal('head_mismatch', 'The tape changed during verification.');
+  }
+  if (!derived.request) return derived;
+  const { request, excluded } = derived;
+  const response = await admittedClient.planCausalUndo(request);
   if (response?.ok !== true) return { ...response, ok: false, tape_verified: true, rollback_executed: false };
   const { receipt } = response;
   return {

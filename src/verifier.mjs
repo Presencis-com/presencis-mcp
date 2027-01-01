@@ -2,6 +2,8 @@
 // Checks RFC 8785 JCS SHA-256 and key windows locally in Node.js, and verifies Ed25519 +
 // FIPS 204 ML-DSA-65 signatures inside the pinned 128,499-byte zero-import presencis-verify.wasm binary.
 
+import { DOMAIN_LEDGERS, DOMAIN_TAPE_LEDGERS, DOMAIN_WRITES } from './domains/index.mjs';
+import { immutableJson } from './domains/registry.mjs';
 import { createHash, timingSafeEqual } from 'node:crypto';
 import {
   BUNDLED_WASM_BYTES,
@@ -10,7 +12,7 @@ import {
   loadBundledWasm,
 } from '@presencis/verify/node';
 
-export const PACKAGE_VERSION = '0.10.1';
+export const PACKAGE_VERSION = '1.0.0';
 export const WASM_BYTES = 128_499;
 export const WASM_SHA256 = '523cf4ee412363ed66595c11b78b08836f58504d069dc6fd1eeb9d21e1314d71';
 export const SIGNING_DOMAIN = 'presencis-verify-api-v1:';
@@ -158,7 +160,7 @@ function assertExactMinorUnitToken(rawToken, numericValue) {
 // object under a name in exactIntObjects or exactSignedIntOrBoolObjects. openObjects names objects in which the caller
 // chooses the member names: a name there says nothing about its value, so only the numbers are checked. onNumber is told of
 // every number with its raw token, onArrayItem of every other value held directly by the array of a named member, and onMember
-// of every member with its value and where the text of that value starts and ends in raw.
+// of every member with its value, value depth (1 for top-level members), and raw value span, after its children.
 export function parseJsonStrict(
   raw,
   {
@@ -240,7 +242,7 @@ export function parseJsonStrict(
         space();
         const start = pos;
         doc[key] = readValue(depth + 1, key, rootIndex, field, null, inside);
-        if (onMember) onMember({ field: key, value: doc[key], start, end: pos });
+        if (onMember) onMember({ field: key, value: doc[key], depth: depth + 1, start, end: pos });
         if (typeof doc[key] !== 'number') refuseNonInteger(doc[key], key, field, inside);
         refuseNonObject(doc[key], key, field, inside);
       } while (take(','));
@@ -428,6 +430,47 @@ function withinWindow(key, body) {
 
 // The commerce, agent, parser and assurance receipts, by the schema that each kind is published under. Each of them states both
 // members of its grade. Same table as the browser verifier.
+export const SNOMED_SCHEMA = 'presencis-snomed-subsumption-v1';
+export const SNOMED_IS_A_TYPE_ID = '116680003';
+export const SNOMED_HONESTY_BOUNDARY = 'NHS clinical-safety-aligned design (DCB0129/0160); decision-support evidence — does not replace licensed clinical judgement or constitute a CSO-approved clinical safety case. Stateless Bring-Your-Own-Snapshot (BYOS) terminology verification over the submitted SNOMED CT slice only. Checks transitive active 116680003 (IS-A) ancestry. not_subsumed means no such path exists in this slice. A fuller edition may differ. Presencis bundles, retains and redistributes no terminology release or descriptions. No PII or PHI permitted. Only the SHA-256 digest of the licence reference is returned. Tier A interoperability verification only. No medical-device or SaMD use, diagnosis or treatment recommendation.';
+
+const VERHOEFF_D = [
+  [0, 1, 2, 3, 4, 5, 6, 7, 8, 9], [1, 2, 3, 4, 0, 6, 7, 8, 9, 5], [2, 3, 4, 0, 1, 7, 8, 9, 5, 6],
+  [3, 4, 0, 1, 2, 8, 9, 5, 6, 7], [4, 0, 1, 2, 3, 9, 5, 6, 7, 8], [5, 9, 8, 7, 6, 0, 4, 3, 2, 1],
+  [6, 5, 9, 8, 7, 1, 0, 4, 3, 2], [7, 6, 5, 9, 8, 2, 1, 0, 4, 3], [8, 7, 6, 5, 9, 3, 2, 1, 0, 4],
+  [9, 8, 7, 6, 5, 4, 3, 2, 1, 0],
+];
+const VERHOEFF_P = [
+  [0, 1, 2, 3, 4, 5, 6, 7, 8, 9], [1, 5, 7, 6, 2, 8, 3, 0, 9, 4], [5, 8, 0, 3, 7, 9, 6, 1, 4, 2],
+  [8, 9, 1, 6, 0, 4, 3, 5, 2, 7], [9, 4, 5, 3, 1, 2, 6, 8, 7, 0], [4, 2, 8, 6, 5, 7, 3, 9, 0, 1],
+  [2, 7, 9, 3, 8, 0, 6, 4, 1, 5], [7, 0, 4, 6, 9, 1, 3, 2, 5, 8],
+];
+
+export const isSnomedIdentifier = (value) => typeof value === 'string' && /^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$/.test(value);
+
+export function isSnomedSctid(value, partitions = ['00', '10']) {
+  if (typeof value !== 'string' || !/^[1-9][0-9]{5,17}$/.test(value) || !partitions.includes(value.slice(-3, -1))) {
+    return false;
+  }
+  let check = 0;
+  for (let i = 0; i < value.length; i++) {
+    const digit = value.charCodeAt(value.length - 1 - i) - 48;
+    check = VERHOEFF_D[check][VERHOEFF_P[i % 8][digit]];
+  }
+  return check === 0;
+}
+
+export function isSnomedDate(value) {
+  if (typeof value !== 'string' || !/^[0-9]{8}$/.test(value)) return false;
+  const year = Number(value.slice(0, 4));
+  const month = Number(value.slice(4, 6));
+  const day = Number(value.slice(6));
+  if (year === 0) return false;
+  const date = new Date(0);
+  date.setUTCFullYear(year, month - 1, day);
+  return date.getUTCFullYear() === year && date.getUTCMonth() === month - 1 && date.getUTCDate() === day;
+}
+
 const GRADED_SCHEMAS = new Map([
   ['commerce_margin', 'presencis-commerce-margin-v1'], ['decimal_migration', 'presencis-decimal-migration-v1'],
   ['agent_shield', 'presencis-agent-shield-v1'], ['causal_undo', 'presencis-causal-undo-v1'],
@@ -440,6 +483,7 @@ const GRADED_SCHEMAS = new Map([
   ['proof_axiom_audit', 'presencis-proof-audit-v1'], ['control_evidence_resolve', 'presencis-control-evidence-v1'],
   ['procurement_screen_stateless', 'presencis-procurement-screen-v1'], ['optimality_drift_monitor', 'presencis-optimality-drift-v1'],
   ['shadow_reconcile_diff', 'presencis-shadow-reconcile-v1'], ['board_assurance_pack', 'presencis-board-assurance-v1'],
+  ['snomed_subsumption', SNOMED_SCHEMA],
 ]);
 // The four tiers published in OpenAPI that such a receipt may name. Only licensed_tier1 may state production_audit_eligible: true.
 const GRADED_TIERS = ['public_sandbox', 'sandbox_key', 'test_billing_sandbox', 'licensed_tier1'];
@@ -449,9 +493,11 @@ const GRADED_TIERS = ['public_sandbox', 'sandbox_key', 'test_billing_sandbox', '
 // receipt, whose published contract has no place for a grade, or one from before grades were signed. A commerce or agent
 // receipt is neither, so it has to state both, and under one of the two tiers above.
 export function gradeContradiction({ kind, schema, attestation_tier: tier, production_audit_eligible: eligible }) {
-  const isGraded = GRADED_SCHEMAS.has(kind) || [...GRADED_SCHEMAS.values()].includes(schema);
+  const isGraded = GRADED_SCHEMAS.has(kind) || [...GRADED_SCHEMAS.values()].includes(schema) ||
+    DOMAIN_GRADED_SCHEMAS.has(kind) || DOMAIN_KIND_BY_SCHEMA.has(schema);
   if (isGraded) {
-    return GRADED_TIERS.includes(tier) && typeof eligible === 'boolean' && eligible === (tier === 'licensed_tier1') ? null
+    const ledger = DOMAIN_LEDGER_KINDS.has(kind) || DOMAIN_LEDGER_KINDS.has(DOMAIN_KIND_BY_SCHEMA.get(schema));
+    return GRADED_TIERS.includes(tier) && !(ledger && tier === 'sandbox_key') && eligible === (tier === 'licensed_tier1') ? null
       : 'The signed attestation_tier and production_audit_eligible are missing or contradict each other, so nothing in this receipt can be relied on.';
   }
   if (tier === undefined && eligible === undefined) return null;
@@ -748,7 +794,6 @@ export async function verifyApiReceipt(
               ? 'Ed25519 signature failed verification.'
               : 'ML-DSA-65 (FIPS 204) signature failed verification.',
           { jcs: true, keyMaterial: true, keyWindow: true, ed25519: edOk, mldsa65: mlOk },
-          { keyId: key.key_id },
         );
       }
       return lastFailure;
@@ -894,6 +939,11 @@ export async function verifyApiTape(
         wasmSha256: WASM_SHA256,
         results,
       };
+    }
+    const schemaBad = domainSchemaRefusal(entry);
+    if (schemaBad) {
+      results.pop();
+      return { ok: false, ...schemaBad, verifiedCount: idx, totalCount: tape.length, anchored, nextAfter, wasmSha256: WASM_SHA256, results };
     }
     prevSha = entry.receipt_sha256;
   }
@@ -1764,7 +1814,175 @@ const RECEIPT_INTEGERS = new Map([
 const integersHold = (receipt) => (RECEIPT_INTEGERS.get(receipt.kind) ?? []).every(([entriesOf, members]) =>
   entriesOf(receipt).every((entry) => Object.entries(members).every(([name, holds]) => holds(entry[name]))));
 
+const SNOMED_RF2_FINDINGS = ['invalid_is_a_relationship_group', 'mixed_characteristic_types'];
+const SNOMED_EDGE_FINDINGS = ['self_loop', 'duplicate_parent', 'unknown_parent', 'active_concept_inactive_parent'];
+const SNOMED_FINDINGS = [
+  'snapshot_digest_mismatch', ...SNOMED_RF2_FINDINGS, ...SNOMED_EDGE_FINDINGS, 'cycle_detected',
+  'concept_not_in_snapshot', 'target_root_not_in_snapshot', 'concept_inactive', 'target_root_inactive',
+];
+const SNOMED_IGNORED_COUNTS = [
+  'inactive_relationships_ignored', 'non_is_a_relationships_ignored', 'filtered_characteristic_relationships_ignored',
+];
+const SNOMED_RECEIPT_FIELDS = [
+  'kind', 'schema', 'doc_sha256', 'snapshot_sha256', 'query_id', 'edition_id', 'input_mode', 'effective_time',
+  'licence_attestation_sha256', 'is_a_type_id', 'characteristic_type_id', 'expected_snapshot_sha256', 'snapshot_digest_matched',
+  'rf2_concepts_sha256', 'rf2_relationships_sha256', 'concept_count', 'active_concept_count', 'inactive_concept_count',
+  'is_a_edge_count', ...SNOMED_IGNORED_COUNTS, 'concept_id', 'target_root_id', 'concept_active', 'target_root_active',
+  'subsumes', 'witness_path', 'cycle_path', 'hop_count', 'finding_codes', 'verdict', 'honesty_boundary',
+  'observed_at', 'attestation_tier', 'production_audit_eligible', 'key_id', 'receipt_sha256', 'signatures',
+];
+
+function snomedCountsHold(r) {
+  const sameConcept = r.concept_id === r.target_root_id;
+  const endpoints = sameConcept ? [r.concept_active] : [r.concept_active, r.target_root_active];
+  return integerFrom(1, 4096)(r.concept_count) && [r.active_concept_count, r.inactive_concept_count].every(integerFrom(0, 4096)) &&
+    r.active_concept_count + r.inactive_concept_count === r.concept_count &&
+    [r.is_a_edge_count, ...SNOMED_IGNORED_COUNTS.map((field) => r[field])].every(integerFrom(0, 16_384)) &&
+    endpoints.filter((active) => active === true).length <= r.active_concept_count &&
+    endpoints.filter((active) => active === false).length <= r.inactive_concept_count;
+}
+
+function snomedRf2MinSizes(r) {
+  const findings = Array.isArray(r.finding_codes) ? r.finding_codes : [];
+  const invalidGroup = r.verdict === 'refuse_invalid_hierarchy' && findings.includes('invalid_is_a_relationship_group');
+  const mixed = r.verdict === 'refuse_invalid_hierarchy' && findings.includes('mixed_characteristic_types');
+  const uncounted = invalidGroup && r.filtered_characteristic_relationships_ignored === 0
+    ? (mixed ? Math.max(1, 2 - r.is_a_edge_count) : 1)
+    : 0;
+  const totalRows = r.is_a_edge_count + r.inactive_relationships_ignored +
+    r.non_is_a_relationships_ignored + r.filtered_characteristic_relationships_ignored + uncounted;
+  const charExtra = r.characteristic_type_id === null ? 0
+    : Math.max(0, r.characteristic_type_id.length - 6) * (r.is_a_edge_count + uncounted);
+  // Concept and relationship IDs each have 1,800 unique six-digit values.
+  const relChars = 112 + 62 * (r.inactive_relationships_ignored + r.non_is_a_relationships_ignored) +
+    65 * (r.is_a_edge_count + r.filtered_characteristic_relationships_ignored + uncounted) +
+    charExtra + Math.max(0, totalRows - 1800);
+  const conceptChars = 51 + 32 * r.concept_count + Math.max(0, r.concept_count - 1800);
+  // RFC 8259 JSON strings must escape every TAB and LF (+1 byte each).
+  const escapedBytes = conceptChars + 4 + 5 * r.concept_count + relChars + 9 + 10 * totalRows;
+  return { relChars, conceptChars, escapedBytes };
+}
+
+function snomedModeHolds(r) {
+  const { effective_time, characteristic_type_id, rf2_concepts_sha256, rf2_relationships_sha256 } = r;
+  if (r.input_mode === 'concept_graph') {
+    return orNull(isSnomedDate)(effective_time) && characteristic_type_id === null &&
+      rf2_concepts_sha256 === null && rf2_relationships_sha256 === null && SNOMED_IGNORED_COUNTS.every((field) => r[field] === 0) &&
+      r.is_a_edge_count <= r.concept_count * 64;
+  }
+  if (r.input_mode !== 'rf2_snapshot' || !isSnomedDate(effective_time) || !orNull(isSnomedSctid)(characteristic_type_id)) return false;
+  const { relChars, conceptChars, escapedBytes } = snomedRf2MinSizes(r);
+  return isLowerHex(rf2_concepts_sha256, 64) && isLowerHex(rf2_relationships_sha256, 64) &&
+    relChars <= 393_216 && conceptChars <= 393_216 && escapedBytes <= 524_288 &&
+    (r.filtered_characteristic_relationships_ignored === 0 || characteristic_type_id !== null) &&
+    (r.is_a_edge_count === 0 || characteristic_type_id !== null || r.verdict === 'refuse_snapshot_digest_mismatch' ||
+      (r.verdict === 'refuse_invalid_hierarchy' && Array.isArray(r.finding_codes) && r.finding_codes.includes('mixed_characteristic_types')));
+}
+
+function snomedHierarchyRefusalHolds(r) {
+  const { finding_codes: findings, cycle_path: cycle, is_a_edge_count: edges } = r;
+  if (sameValues(findings, ['cycle_detected'])) {
+    const members = new Set(cycle.slice(0, -1));
+    if ((r.concept_active === null && members.has(r.concept_id)) ||
+        (r.target_root_active === null && members.has(r.target_root_id))) return false;
+    const presentActive = new Set([
+      ...(r.concept_active === true ? [r.concept_id] : []),
+      ...(r.target_root_active === true ? [r.target_root_id] : []),
+    ]);
+    const presentInactive = new Set([
+      ...(r.concept_active === false ? [r.concept_id] : []),
+      ...(r.target_root_active === false ? [r.target_root_id] : []),
+    ]);
+    // With no active-to-inactive edge, every member of a directed cycle has the same activity.
+    const allActiveCycle = [...presentInactive].every((id) => !members.has(id)) &&
+      new Set([...members, ...presentActive]).size <= r.active_concept_count;
+    const allInactiveCycle = [...presentActive].every((id) => !members.has(id)) &&
+      new Set([...members, ...presentInactive]).size <= r.inactive_concept_count;
+    const maxCycleEdges = r.active_concept_count * Math.min(Math.max(r.active_concept_count - 1, 0), 64) +
+      r.inactive_concept_count * Math.min(r.concept_count - 1, 64);
+    return cycle.length >= 3 && cycle[0] === cycle.at(-1) && members.size === cycle.length - 1 &&
+      (allActiveCycle || allInactiveCycle) && cycle.length - 1 <= edges && edges <= maxCycleEdges;
+  }
+  if (cycle.length !== 0 || findings.length === 0) return false;
+  if (isWithin(findings, SNOMED_RF2_FINDINGS)) {
+    if (r.input_mode !== 'rf2_snapshot') return false;
+    if (!findings.includes('mixed_characteristic_types')) return r.characteristic_type_id !== null;
+    return r.characteristic_type_id === null && r.filtered_characteristic_relationships_ignored === 0 &&
+      (findings.includes('invalid_is_a_relationship_group') || edges >= 2);
+  }
+  if (!isWithin(findings, SNOMED_EDGE_FINDINGS)) return false;
+  const hasSelf = findings.includes('self_loop');
+  const hasDup = findings.includes('duplicate_parent');
+  const hasUnknown = findings.includes('unknown_parent');
+  const hasInactive = findings.includes('active_concept_inactive_parent');
+  // Only RF2 can have a missing source that points to itself. An active-to-inactive edge is always distinct.
+  const distinctNeeded = (hasInactive ? 1 : 0) + (r.input_mode === 'concept_graph'
+    ? (hasSelf ? 1 : 0) + (hasUnknown ? 1 : 0)
+    : (hasSelf || hasUnknown ? 1 : 0));
+  const minEdges = hasDup ? Math.max(2, distinctNeeded + 1) : Math.max(1, distinctNeeded);
+  return edges >= minEdges && (hasUnknown || edges <= r.concept_count * 64) &&
+    (!hasInactive || (r.active_concept_count >= 1 && r.inactive_concept_count >= 1));
+}
+
+function snomedVerdictHolds(r) {
+  const { verdict, subsumes, finding_codes: findings, witness_path: witness, cycle_path: cycle, hop_count: hops } = r;
+  if (r.snapshot_digest_matched === false || verdict === 'refuse_snapshot_digest_mismatch') {
+    return verdict === 'refuse_snapshot_digest_mismatch' && r.snapshot_digest_matched === false &&
+      sameValues(findings, ['snapshot_digest_mismatch']) && subsumes === null && hops === null && witness.length === 0 && cycle.length === 0;
+  }
+  if (verdict === 'refuse_invalid_hierarchy') {
+    return subsumes === null && hops === null && witness.length === 0 && snomedHierarchyRefusalHolds(r);
+  }
+  // With parents ordered first, concept i has at most min(i, 64) parents.
+  const maxAcyclicEdges = r.concept_count <= 65 ? (r.concept_count * (r.concept_count - 1)) / 2 : 64 * r.concept_count - 2080;
+  if (cycle.length !== 0 || r.is_a_edge_count > maxAcyclicEdges) return false;
+  const { concept_active: concept, target_root_active: target, concept_id: conceptId, target_root_id: targetId } = r;
+  if (verdict === 'refuse_unmapped_concept' || verdict === 'refuse_inactive_concept') {
+    if (subsumes !== null || hops !== null || witness.length !== 0 || findings.length === 0) return false;
+    if (verdict === 'refuse_unmapped_concept') {
+      return sameValues(findings, [
+        ...(concept === null ? ['concept_not_in_snapshot'] : []),
+        ...(target === null ? ['target_root_not_in_snapshot'] : []),
+      ]);
+    }
+    return concept !== null && target !== null && sameValues(findings, [
+      ...(concept === false ? ['concept_inactive'] : []), ...(target === false ? ['target_root_inactive'] : []),
+    ]);
+  }
+  if (findings.length !== 0 || concept !== true || target !== true) return false;
+  if (verdict === 'not_subsumed') {
+    return conceptId !== targetId && subsumes === false && hops === null && witness.length === 0;
+  }
+  return verdict === 'subsumed' && subsumes === true && witness.length >= 1 && witness.length <= r.active_concept_count &&
+    witness[0] === conceptId && witness.at(-1) === targetId && new Set(witness).size === witness.length &&
+    Number.isSafeInteger(hops) && hops === witness.length - 1 && hops <= r.is_a_edge_count && (conceptId === targetId) === (hops === 0);
+}
+
 const CONSISTENCY_RULES = new Map([
+  ['snomed_subsumption', [
+    ['all required receipt fields and only the documented sealing fields', (r) =>
+      SNOMED_RECEIPT_FIELDS.every((field) => Object.hasOwn(r, field)) &&
+      Object.keys(r).every((field) => SNOMED_RECEIPT_FIELDS.includes(field) || field === 'tenant_id') &&
+      (!Object.hasOwn(r, 'tenant_id') || isText(r.tenant_id))],
+    ['the SNOMED receipt schema, IS-A identifier and fixed honesty boundary', (r) =>
+      r.schema === SNOMED_SCHEMA && r.is_a_type_id === SNOMED_IS_A_TYPE_ID && r.honesty_boundary === SNOMED_HONESTY_BOUNDARY],
+    ['valid digests and a snapshot pin result that agrees with them', (r) =>
+      isLowerHex(r.doc_sha256, 64) && isLowerHex(r.snapshot_sha256, 64) &&
+      [r.licence_attestation_sha256, r.expected_snapshot_sha256].every(isDigestOrNull) &&
+      r.snapshot_digest_matched === (r.expected_snapshot_sha256 === null ? null : r.expected_snapshot_sha256 === r.snapshot_sha256)],
+    ['valid identifiers and consistent endpoint flags', (r) =>
+      isSnomedIdentifier(r.query_id) && isSnomedIdentifier(r.edition_id) &&
+      isSnomedSctid(r.concept_id) && isSnomedSctid(r.target_root_id) &&
+      [r.concept_active, r.target_root_active].every(orNull(isFlag)) &&
+      (r.concept_id !== r.target_root_id || r.concept_active === r.target_root_active)],
+    ['whole counts in range that agree with the endpoint flags', snomedCountsHold],
+    ['the date, digests, characteristic and counts appropriate to the snapshot mode', snomedModeHolds],
+    ['ordered findings and a bounded witness and cycle of concept identifiers', (r) =>
+      Array.isArray(r.finding_codes) && r.finding_codes.length <= 4 && inOrder(r.finding_codes, SNOMED_FINDINGS) &&
+      [[r.witness_path, 4096], [r.cycle_path, 4097]].every(([path, max]) =>
+        Array.isArray(path) && path.length <= max && path.every((id) => isSnomedSctid(id)))],
+    ['a verdict that agrees with the first reported failure or the active ancestry result', snomedVerdictHolds],
+  ]],
   ['life_safety_redirect', [
     ['the same route in verdict and dispatch_route', (receipt) => receipt.verdict === receipt.dispatch_route],
     ['emergency_route_declared as true or false', (receipt) => typeof receipt.emergency_route_declared === 'boolean'],
@@ -2665,7 +2883,61 @@ function holdsFor(holds, receipt) {
 // The rules of a kind are read in order, and the first one that is broken is reported. The one about integers holds for every kind
 // that has a row in RECEIPT_INTEGERS and comes last, because the others say more about what is wrong.
 const INTEGER_RULE = ['every amount, count, rate, and offset as a whole number in its published range', integersHold];
+const byDomainKind = select => new Map(DOMAIN_WRITES.map(op => [op.kind, select(op)]));
+const EMPTY_RULES = Object.freeze([]);
+const DOMAIN_GRADED_SCHEMAS = byDomainKind(op => op.schema);
+const DOMAIN_KIND_BY_SCHEMA = new Map(DOMAIN_WRITES.map(op => [op.schema, op.kind]));
+const DOMAIN_CONSISTENCY_RULES = byDomainKind(op => op.verifier.invariants);
+const DOMAIN_INTEGER_RULES = byDomainKind(op => op.verifier.integers ?? EMPTY_RULES);
+const DOMAIN_ALWAYS_FALSE = byDomainKind(op => op.verifier.alwaysFalse ?? EMPTY_RULES);
+const DOMAIN_ARTIFACT_RULES = byDomainKind(op => Object.freeze((op.verifier.artifacts ?? []).map(rule =>
+  Object.freeze({ ...rule, fields: Object.freeze(Object.keys(rule.fields)) }))));
+const DOMAIN_ARTIFACT_PROPERTIES = Object.freeze(Object.fromEntries(DOMAIN_WRITES.flatMap(op =>
+  (op.verifier.artifacts ?? []).flatMap(rule => Object.entries(rule.fields)))));
+const DOMAIN_LEDGER_KINDS = new Set(DOMAIN_WRITES.filter(op => op.idField).map(op => op.kind));
+const VERIFY_HELPERS = Object.freeze({ canonicalize, sha256Hex, isLowerHex, isPlainObject, decodeStrictBase64 });
+
+function syncHook(hook, ...args) {
+  try {
+    const value = hook(...args);
+    if (value instanceof Promise) void value.catch(() => {});
+    return typeof value === 'boolean' ? value : null;
+  } catch {
+    return null;
+  }
+}
+
+function domainArtifactPlan(receipt) {
+  const rules = DOMAIN_ARTIFACT_RULES.get(receipt.kind) ?? [];
+  const due = new Map();
+  for (const rule of rules) for (const field of rule.fields) due.set(field, syncHook(rule.due, receipt, field));
+  return { rules, due };
+}
+
+export function domainSchemaRefusal({ kind, schema }) {
+  const domainSchema = DOMAIN_GRADED_SCHEMAS.get(kind), domainKind = DOMAIN_KIND_BY_SCHEMA.get(schema);
+  if ((domainSchema && schema !== domainSchema) || (domainKind && domainKind !== kind)) {
+    return { code: 'receipt_invariant_violated', reason: 'The signed domain receipt kind and schema disagree.' };
+  }
+  return null;
+}
+
 function invariantRefusal(receipt) {
+  const schemaRefusal = domainSchemaRefusal(receipt);
+  if (schemaRefusal) return schemaRefusal;
+  if (DOMAIN_GRADED_SCHEMAS.has(receipt.kind)) {
+    const rules = [...DOMAIN_CONSISTENCY_RULES.get(receipt.kind), ...DOMAIN_INTEGER_RULES.get(receipt.kind)];
+    const failed = rules.find(({ holds }) => syncHook(holds, receipt, VERIFY_HELPERS) !== true);
+    const untrue = DOMAIN_ALWAYS_FALSE.get(receipt.kind).find(field => receipt[field] !== false);
+    if (failed || untrue) {
+      return { code: 'receipt_invariant_violated',
+        reason: failed ? `The signed domain receipt fails this check: ${failed.description}.` :
+          `The signed domain receipt must state ${untrue}: false.` };
+    }
+  }
+  if (receipt.schema === SNOMED_SCHEMA && receipt.kind !== 'snomed_subsumption') {
+    return { code: 'receipt_invariant_violated', reason: 'The SNOMED subsumption schema requires the snomed_subsumption receipt kind.' };
+  }
   const untrue = (ALWAYS_FALSE.get(receipt.kind) ?? []).find((field) => receipt[field] !== false);
   const broken = untrue === undefined
     ? [...(CONSISTENCY_RULES.get(receipt.kind) ?? []), INTEGER_RULE].find(([, holds]) => !holdsFor(holds, receipt))?.[0]
@@ -2692,7 +2964,14 @@ const COMMITTED_DIGESTS = new Map([
   ['agent_shield', ['redacted_payloads_sha256', always]],
 ]);
 
-function digestRefusal(receipt) {
+function digestRefusal(receipt, plan) {
+  for (const { fields, digestField } of plan.rules) {
+    const due = fields.map(field => plan.due.get(field));
+    const digest = receipt[digestField];
+    if (due.includes(null) || (due.includes(true) ? !isLowerHex(digest, 64) : digest != null)) {
+      return { code: 'invalid_artifact_commitment', reason: 'The signed domain artifact commitment is missing, malformed or unexpected.' };
+    }
+  }
   const [field, due] = COMMITTED_DIGESTS.get(receipt.kind) ?? [];
   return field === undefined || !due(receipt) || isLowerHex(receipt[field], 64) ? null : {
     code: 'invalid_artifact_commitment',
@@ -2703,9 +2982,18 @@ function digestRefusal(receipt) {
 // A receipt that breaks an invariant of its kind, that carries no usable digest of what was issued with it or contradicts
 // itself about it, or that answers a request for something else, cannot be used. Returns that refusal, or null. requested
 // is null when the request is not known.
-function commitmentRefusal(receipt, requested) {
-  const broken = invariantRefusal(receipt) ?? digestRefusal(receipt);
+function commitmentRefusal(receipt, requested, plan) {
+  const broken = invariantRefusal(receipt) ?? digestRefusal(receipt, plan);
   if (broken !== null) return broken;
+  if (DOMAIN_GRADED_SCHEMAS.has(receipt.kind) && requested !== null) {
+    const optionalRules = plan.rules.filter(rule => rule.optional);
+    const targets = (optionalRules.length ? optionalRules : plan.rules.length === 1 ? plan.rules : []).flatMap(rule => rule.fields);
+    const ok = typeof requested === 'boolean'
+      ? targets.length > 0 && targets.every(field => plan.due.get(field) === requested)
+      : isPlainObject(requested) && targets.length > 0 && targets.every(field => Object.hasOwn(requested, field)) &&
+        Object.entries(requested).every(([field, want]) => typeof want === 'boolean' && plan.due.has(field) && plan.due.get(field) === want);
+    if (!ok) return { code: 'receipt_binding_mismatch', reason: 'Signed domain receipt disagrees with the requested side artifact.' };
+  }
   if (receipt.kind !== 'pii_scrub') return null;
   const contradiction = scrubMapCommitmentError(receipt);
   if (contradiction !== null) return { code: 'invalid_artifact_commitment', reason: contradiction };
@@ -2775,14 +3063,16 @@ const ARTIFACT_RULES = new Map([
   )],
 ]);
 export const SIDE_ARTIFACTS = Object.freeze(
-  [...ARTIFACT_RULES.values()].flatMap((rules) => rules.flatMap((rule) => rule.fields)),
+  [...[...ARTIFACT_RULES.values()].flatMap(rules => rules.flatMap(rule => rule.fields)), ...Object.keys(DOMAIN_ARTIFACT_PROPERTIES)],
 );
 
 // Sort what a response carries, and what it lacks, by what its receipt calls for.
-function sortArtifacts(receipt, response) {
-  const rules = ARTIFACT_RULES.get(receipt.kind) ?? [];
-  const due = rules.flatMap((rule) => rule.fields.filter((field) => rule.due(receipt, field)));
-  const supplied = SIDE_ARTIFACTS.filter((field) => Object.hasOwn(response, field));
+function sortArtifacts(receipt, response, plan) {
+  const domain = DOMAIN_GRADED_SCHEMAS.has(receipt.kind);
+  const rules = domain ? plan.rules : ARTIFACT_RULES.get(receipt.kind) ?? [];
+  const due = domain ? [...plan.due].filter(([, required]) => required).map(([field]) => field) :
+    rules.flatMap(rule => rule.fields.filter(field => rule.due(receipt, field)));
+  const supplied = SIDE_ARTIFACTS.filter(field => Object.hasOwn(response, field));
   return {
     rules,
     supplied,
@@ -2800,9 +3090,16 @@ export function verifyReceiptArtifacts(receipt, response, { requested = null } =
   if (!isPlainObject(receipt) || !isPlainObject(response)) {
     return refuse('invalid_side_artifact', 'Receipt and response must be JSON objects.');
   }
-  const unusable = commitmentRefusal(receipt, requested);
+  const domain = DOMAIN_GRADED_SCHEMAS.has(receipt.kind) || DOMAIN_KIND_BY_SCHEMA.has(receipt.schema);
+  const checked = domain ? immutableJson(receipt) : receipt;
+  const plan = domainArtifactPlan(checked);
+  const unusable = commitmentRefusal(checked, requested, plan);
   if (unusable !== null) return refuse(unusable.code, unusable.reason);
-  const { rules, supplied, stray, missing } = sortArtifacts(receipt, response);
+  const { rules, supplied, stray, missing } = sortArtifacts(checked, response, plan);
+  if (domain && Object.keys(response).some(field => !['receipt', 'key_id'].includes(field) && !supplied.includes(field) &&
+      !(DOMAIN_LEDGER_KINDS.has(checked.kind) && field === 'idempotent' && typeof response[field] === 'boolean'))) {
+    return refuse('unexpected_side_artifact', 'The response carries an undeclared side artifact.');
+  }
   if (stray.length > 0) {
     return refuse('unexpected_side_artifact', `The response carries ${stray[0]}, which this receipt does not commit to or the request did not ask for.`);
   }
@@ -2811,11 +3108,12 @@ export function verifyReceiptArtifacts(receipt, response, { requested = null } =
   }
   for (const { fields, matches, alwaysFalse = [] } of rules) {
     const held = fields.filter((field) => supplied.includes(field));
-    if (held.length > 0 && !matches(receipt, Object.fromEntries(held.map((field) => [field, response[field]])))) {
-      return refuse('side_artifact_mismatch', `The digest in the signed receipt does not match the returned ${held.join(' and ')}.`);
-    }
+    if (held.length === 0) continue;
+    const artifacts = Object.fromEntries(held.map(field => [field, response[field]]));
+    const matched = domain ? syncHook(() => matches(checked, immutableJson(artifacts), VERIFY_HELPERS)) === true : matches(checked, artifacts);
+    if (!matched) return refuse('side_artifact_mismatch', `The digest in the signed receipt does not match the returned ${held.join(' and ')}.`);
     for (const field of held) {
-      const broken = alwaysFalse.find((member) => response[field][member] !== false);
+      const broken = alwaysFalse.find((member) => response[field]?.[member] !== false);
       if (broken !== undefined) {
         return refuse('invalid_side_artifact', `The returned ${field} must state ${broken}: false, and this one does not.`);
       }
@@ -2843,9 +3141,11 @@ export function verifySavedArtifacts(receiptResult, receipt, saved, { receiptOnl
     return { ...unnamed, ok: false, code: 'receipt_binding_mismatch', reason: mismatch, missing_artifacts: [] };
   }
   if (receiptOnly === true) {
-    const unusable = commitmentRefusal(receipt, requested);
+    const checked = DOMAIN_GRADED_SCHEMAS.has(receipt.kind) ? immutableJson(receipt) : receipt;
+    const plan = domainArtifactPlan(checked);
+    const unusable = commitmentRefusal(checked, requested, plan);
     if (unusable !== null) return { ...unnamed, ok: false, ...unusable, missing_artifacts: [] };
-    const { supplied, missing } = sortArtifacts(receipt, saved);
+    const { supplied, missing } = sortArtifacts(checked, saved, plan);
     return {
       ...receiptResult,
       reason: `${receiptResult.reason} Only the receipt was checked, not anything returned beside it.`,
@@ -2856,7 +3156,10 @@ export function verifySavedArtifacts(receiptResult, receipt, saved, { receiptOnl
       unchecked_artifacts: supplied,
     };
   }
-  const artifacts = verifyReceiptArtifacts(receipt, saved, { requested });
+  // The CLI can save its own verification metadata alongside the wire response.
+  const { ok: _ok, signed: _signed, http_status: _status, offline_verification: _check,
+    artifact_verification: _artifacts, ...envelope } = saved ?? {};
+  const artifacts = verifyReceiptArtifacts(receipt, DOMAIN_GRADED_SCHEMAS.has(receipt.kind) && isPlainObject(saved) ? envelope : saved, { requested });
   if (!artifacts.ok) {
     const { code, reason, missing } = artifacts;
     const optIn = missing.length > 0
@@ -3011,10 +3314,15 @@ export function verifyProvenanceProofReceipt(receipt, expectedEventReceipt = und
   );
   if (!pathCheck.ok) return pathCheck;
 
+  const proofSchemaBad = domainSchemaRefusal(receipt);
+  if (proofSchemaBad) return { ok: false, ...proofSchemaBad };
+
   if (expectedEventReceipt !== undefined) {
     if (!isPlainObject(expectedEventReceipt) || expectedEventReceipt.kind !== 'provenance_event') {
       return { ok: false, code: 'invalid_event_receipt', reason: 'expectedEventReceipt must be a provenance_event receipt object.' };
     }
+    const evSchemaBad = domainSchemaRefusal(expectedEventReceipt);
+    if (evSchemaBad) return { ok: false, ...evSchemaBad };
     if (typeof receipt.tenant_id !== 'string' || !receipt.tenant_id ||
         expectedEventReceipt.tenant_id !== receipt.tenant_id) {
       return { ok: false, code: 'event_binding_mismatch', reason: 'Provenance proof tenant_id disagrees with expected event receipt.' };
@@ -3050,6 +3358,7 @@ export function verifyProvenanceProofReceipt(receipt, expectedEventReceipt = und
 // Every identifier that names a ledger family. A sequential receipt or checkpoint carries exactly one.
 const ALL_LEDGER_ID_FIELDS = Object.freeze([
   'chain_id', 'budget_id', 'mandate_id', 'ledger_id', 'baseline_id', 'clearing_id', 'ceremony_id',
+  ...DOMAIN_LEDGERS.map(plugin => plugin.idField),
 ]);
 
 // Canonical receipt kinds by ledger position. genesisKind / subsequentKind are the only values a caller may
@@ -3098,9 +3407,11 @@ const SEQUENTIAL_LEDGER_RULES = Object.freeze({
     subsequentKind: 'custody_ceremony_approval',
   }),
 });
-const SEQUENTIAL_LEDGER_ID_FIELDS = Object.freeze(Object.keys(SEQUENTIAL_LEDGER_RULES));
+const DOMAIN_SEQUENTIAL_LEDGER_RULES = new Map(DOMAIN_TAPE_LEDGERS.map(plugin => [plugin.idField, plugin.sequence]));
+const DOMAIN_LEDGER_ID = /^[A-Za-z0-9][A-Za-z0-9._-]{0,127}$/;
+const SEQUENTIAL_LEDGER_ID_FIELDS = Object.freeze([...Object.keys(SEQUENTIAL_LEDGER_RULES), ...DOMAIN_SEQUENTIAL_LEDGER_RULES.keys()]);
 
-function foreignLedgerIdField(value, idField) {
+export function foreignLedgerIdField(value, idField) {
   return ALL_LEDGER_ID_FIELDS.find((field) => field !== idField && Object.hasOwn(value, field));
 }
 
@@ -3132,8 +3443,9 @@ export async function verifySequentialTape(
   if (typeof idField !== 'string' || !SEQUENTIAL_LEDGER_ID_FIELDS.includes(idField)) {
     return { ok: false, code: 'invalid_ledger_type', reason: `idField must be strictly one of: ${SEQUENTIAL_LEDGER_ID_FIELDS.join(', ')}.` };
   }
-  const ledgerRule = SEQUENTIAL_LEDGER_RULES[idField];
-  if (typeof expectedId !== 'string' || !expectedId.trim()) {
+  const domainRule = DOMAIN_SEQUENTIAL_LEDGER_RULES.get(idField);
+  const ledgerRule = domainRule ?? SEQUENTIAL_LEDGER_RULES[idField];
+  if (typeof expectedId !== 'string' || !expectedId.trim() || (domainRule && DOMAIN_LEDGER_ID.exec(expectedId)?.[0] !== expectedId)) {
     return { ok: false, code: 'invalid_ledger_id', reason: `${idField} expectedId must be a non-empty string.` };
   }
   if (expectedKinds !== undefined) {
@@ -3318,6 +3630,13 @@ export async function verifySequentialTape(
         reason: `Subsequent receipt (seq=${entry.seq}) must have kind=${allowedSubsequentKinds.join(' or ')}, got ${String(entry.kind)}.`,
       };
     }
+    if (domainRule) {
+      const refused = verifyReceiptArtifacts(entry, { receipt: entry });
+      if (!refused.ok) return { ok: false, code: refused.code, index: i, reason: refused.reason };
+    } else {
+      const refused = domainSchemaRefusal(entry);
+      if (refused) return { ok: false, index: i, ...refused };
+    }
     if (entry.kind === 'provenance_event') {
       const expectedLeaf = computeProvenanceLeafHash(entry);
       if (expectedLeaf !== entry.leaf_sha256) {
@@ -3354,7 +3673,7 @@ export async function verifySequentialTape(
       return {
         ok: false,
         code: 'head_checkpoint_mismatch',
-        reason: `Tape tail (tenant=${tenantId}, seq=${prevSeq}, sha=${prevSha}) disagrees with trusted terminal checkpoint (tenant=${expectedHead.tenant_id}, seq=${expectedHead.seq}).`,
+        reason: 'Tape tail disagrees with the trusted terminal checkpoint.',
       };
     }
   }

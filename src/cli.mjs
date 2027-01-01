@@ -1,5 +1,9 @@
 // Headless CLI and MCP entrypoint dispatcher for @presencis/mcp.
 
+import { isDeepStrictEqual, types } from 'node:util';
+import { parseAgentFlags, resolveAgentOptions } from './agent-options.mjs';
+import { DOMAIN_LEDGER_READS, DOMAIN_LEDGER_WRITES, DOMAIN_TAPE_LEDGERS, DOMAIN_OPERATIONS } from './domains/index.mjs';
+import { domainUsage, immutableJson } from './domains/registry.mjs';
 import { readFileSync, statSync } from 'node:fs';
 import {
   MAX_AUDIT_FILES,
@@ -14,19 +18,27 @@ import {
   LEDGER_INTEGER_POLICIES,
   MAX_STANDARD_BODY_BYTES,
   MAX_TFPAK_BODY_BYTES,
+  OPERATION_CATALOG,
   PresencisApiClient,
   bindingArgumentRefusal,
+  deriveClientView,
+  getClientAgentOptions,
   readExpectedDocument,
+  savedReceiptNumberRefusal,
   savedRequestBinding,
 } from './client.mjs';
+import { readManifest } from './manifests.mjs';
+import { holdsCredential, isSecretText } from './mcp-config.mjs';
 import { PACKAGE_VERSION, createMcpServer } from './mcp-server.mjs';
 import { runMcpProxy } from './proxy.mjs';
+import { apiDiscovery } from './tools.mjs';
 import { assertWritableTarget, resolveRoot, writeFileAtomic } from './safe-files.mjs';
 import { MAX_TAPE_BYTES, planSessionUndo, verifySessionTape } from './session-tape.mjs';
 import { createStreamGuard } from './stream-guard.mjs';
 import {
   MAX_OFFLINE_TFPAK_BYTES,
   MAX_PINS_JSON_BYTES,
+  SIDE_ARTIFACTS,
   computeProvenanceLeafHash,
   isPlainObject,
   parseJsonStrict,
@@ -40,8 +52,25 @@ import {
 } from './verifier.mjs';
 
 const COMPUTE_COMMANDS = new Map(COMPUTE_OPERATIONS.map((operation) => [operation.command, operation]));
+const DOMAIN_LEDGER_COMMANDS = new Map([...DOMAIN_LEDGER_WRITES, ...DOMAIN_LEDGER_READS].map(op => [op.command, op]));
+Object.freeze(readManifest.prototype);
+const LOCAL_CLI_HELPERS = Object.freeze({
+  readManifest: Object.freeze(readManifest),
+  holdsCredential: Object.freeze(holdsCredential),
+  isSecretText: Object.freeze(isSecretText),
+});
+
+function domainHelp(op) {
+  return [`  ${domainUsage(op)}`, `    ${op.cli?.help ?? op.help}`,
+    ...(op.cli?.flags ?? []).map(flag => `    ${flag.name}  ${flag.description}`)].join('\n');
+}
+
+const DOMAIN_COMMANDS_HELP = DOMAIN_OPERATIONS.length === 0 ? '' :
+  '\nCommands (Domain APIs):\n' + DOMAIN_OPERATIONS.map(domainHelp).join('\n') + '\n';
 // A saved response keeps its side artifact, and the CLI saves it indented.
 const MAX_SAVED_RECEIPT_BYTES = 16 * 1024 * 1024;
+
+const HOSTED_COMMANDS = new Map(OPERATION_CATALOG.operations.map(op => [op.command, op]));
 
 const HELP_TEXT = `@presencis/mcp ${PACKAGE_VERSION} — MCP server & headless CLI for api.presencis.dev
 
@@ -142,6 +171,8 @@ Commands (Stateless Compute — no API key required; anything returned beside th
                                       (as complete as the telemetry submitted)
   assemble-board-pack <file|->        POST /v1/governance/board-assurance + offline signature check
                                       (evidence for the stated coverage, never a certification)
+  verify-snomed-subsumption <file|->  POST /v1/clinical/snomed-subsumption + offline signature check
+                                      (active IS-A ancestry in the submitted snapshot only)
 
 Commands (Repository Audit — no API key required):
   audit [dir] [--offline] [--format json|text] [--out <file>] [--ci] [--write-ci [--force]] [--scan-user-mcp]
@@ -239,6 +270,17 @@ Environment:
                                       or Licensed Tier-1 key for EU ledgers (ratchet / mandates / provenance / privacy /
                                       procurement / policy / commerce / custody)
   PRESENCIS_API_BASE                  Optional API origin override (default: https://api.presencis.dev)
+  PRESENCIS_MCP_SUITE                  Limit API access to one suite
+  PRESENCIS_MCP_MODE                  Server mode: full or compact
+  PRESENCIS_MAX_CREDITS               Local credit cap
+
+Agent options:
+  --suite <suite>                     Limit API access to one suite
+  --mode <full|compact>               Select the server tool view
+  --max-credits <N>                   Set a local credit cap
+  --idempotency-key <key>              Attach a key to one hosted submission
+  Each submission reserves credits, including retries using the same idempotency key.
+  Billing deduplication is controlled by the upstream service.
 
 Docs & Licensing:
   https://presencis.dev/apis/  ·  https://console.presencis.dev/login  ·  https://presencis.dev/licensing/#offer-desk
@@ -313,7 +355,7 @@ function valueBehind(args, idx, stdin) {
 // Reads the options of a command in one pass from left to right, so that each value is the one behind its own option, whatever
 // comes later. files are the options that name a file to read. Returns { options, places }, or null when an option is not known or is
 // given twice.
-function readOptions(args, { values = [], files = [], switches = [] }) {
+function readOptions(args, { values = [], files = [], switches = [], integers = [] }) {
   const options = {};
   const places = [];
   for (let index = 0; index < args.length; index += 1) {
@@ -325,7 +367,7 @@ function readOptions(args, { values = [], files = [], switches = [] }) {
       continue;
     }
     if (Object.hasOwn(options, arg)) return null;
-    options[arg] = takesValue ? valueBehind(args, index, files.includes(arg)) : true;
+    options[arg] = takesValue ? (integers.includes(arg) ? args[index + 1] : valueBehind(args, index, files.includes(arg))) : true;
     if (takesValue) index += 1;
   }
   return { options, places };
@@ -417,25 +459,115 @@ const VERIFY_TAPE_ID_FLAGS = Object.freeze([
   ['--baseline', 'baseline_id'],
   ['--clearing', 'clearing_id'],
   ['--ceremony', 'ceremony_id'],
+  ...DOMAIN_TAPE_LEDGERS.map(plugin => Object.freeze([plugin.idFlag, plugin.idField])),
 ]);
+
+function domainOptions(op, args) {
+  const contract = op.cli.flags ?? [];
+  const parsed = readOptions(args, {
+    values: contract.filter(flag => flag.type !== 'boolean').map(flag => flag.name),
+    switches: contract.filter(flag => flag.type === 'boolean').map(flag => flag.name),
+    integers: contract.filter(flag => flag.type === 'integer').map(flag => flag.name),
+  });
+  if (!parsed) return null;
+  const { options } = parsed;
+  for (const { name, type, required, values, minimum = -Infinity, maximum = Infinity } of contract) {
+    if (!Object.hasOwn(options, name)) {
+      if (required) return null;
+    } else if (type === 'integer') {
+      const raw = options[name], number = Number(raw);
+      if (/^-?(?:0|[1-9][0-9]*)$/.exec(raw)?.[0] !== raw || !Number.isSafeInteger(number) ||
+          number < minimum || number > maximum) return null;
+      options[name] = number;
+    } else if (type === 'enum' && !values.includes(options[name])) return null;
+  }
+  return parsed;
+}
+
+function localArguments(op, args) {
+  try {
+    if (args.every(arg => typeof arg === 'string' && !arg.includes('\0')) && domainOptions(op, args)) {
+      return Object.freeze(args);
+    }
+  } catch {
+    // A missing value uses the same diagnostic as any other invalid option.
+  }
+  throw new Error('Invalid options for local command.');
+}
+
+function domainArguments(op, args) {
+  const parsed = domainOptions(op, args);
+  const member = op.location === 'member';
+  if (!parsed || parsed.places.length !== (member ? 2 : 1)) throw new Error(`Usage: presencis-mcp ${domainUsage(op)}`);
+  const { options, places } = parsed;
+  return { flags: Object.freeze(options), file: places.at(-1), id: member ? places[0] : null };
+}
+
+async function domainDocument(op, args, stdin) {
+  const { file, flags, id } = domainArguments(op, args);
+  const document = await readJsonFileOrStdin(file, MAX_STANDARD_BODY_BYTES, stdin, op);
+  if (!op.cli.applyFlags) return { document, id };
+  if (!isPlainObject(document)) throw new Error('Domain command requires a JSON object.');
+  try {
+    const applyFlags = op.cli.applyFlags;
+    const original = immutableJson(document);
+    const updated = applyFlags(original, flags);
+    if (updated instanceof Promise) void updated.catch(() => {});
+    if (!isPlainObject(updated)) throw new TypeError();
+    if (Object.keys(original).some(key => !Object.hasOwn(updated, key) || !isDeepStrictEqual(updated[key], original[key]))) {
+      throw new TypeError();
+    }
+    return { document: updated, id };
+  } catch {
+    throw new Error('Domain flags conflict with the request document or could not be applied.');
+  }
+}
 
 export async function runCli(
   argv,
-  { stdin = process.stdin, stdout = process.stdout, stderr = process.stderr, client = null } = {},
+  { stdin = process.stdin, stdout = process.stdout, stderr = process.stderr, client = null, budget } = {},
 ) {
-  const cmd = argv[0];
-  const rest = argv.slice(1);
-
-  if (!cmd || cmd === 'serve' || cmd === 'mcp') {
-    const verbose = rest.includes('--verbose') || rest.includes('-V');
-    const apiClient = client ?? new PresencisApiClient();
-    const server = createMcpServer({ client: apiClient });
-    await server.runStdio({ input: stdin, output: stdout, error: stderr, verbose });
-    return 0;
+  let cmd, rest, config, agent, selectedClient;
+  try {
+    const parsed = parseAgentFlags(argv);
+    [cmd, ...rest] = parsed.args;
+    agent = parsed.options;
+    const serve = !cmd || cmd === 'serve' || cmd === 'mcp';
+    if (serve) {
+      if (agent.idempotencyKey !== undefined) throw new TypeError();
+      const server = createMcpServer({ ...agent, client, budget });
+      await server.runStdio({ input: stdin, output: stdout, error: stderr,
+        verbose: rest.includes('--verbose') || rest.includes('-V') });
+      return 0;
+    }
+    config = resolveAgentOptions({ ...agent, client, budget });
+    if (agent.mode !== undefined) throw new TypeError();
+    const operation = HOSTED_COMMANDS.get(cmd);
+    if (agent.idempotencyKey !== undefined &&
+        (!operation || COMPUTE_COMMANDS.get(cmd)?.cli?.run || DOMAIN_LEDGER_COMMANDS.get(cmd)?.cli?.run ||
+         rest.includes('--help') || rest.includes('-h'))) throw new TypeError();
+    if (operation && config.suite && !operation.suites.includes(config.suite)) throw new TypeError();
+    selectedClient = config.client;
+    const tracked = getClientAgentOptions(selectedClient);
+    const narrowsSuite = tracked && config.suite !== undefined && config.suite !== tracked.suite;
+    if (narrowsSuite || agent.idempotencyKey !== undefined) {
+      selectedClient = deriveClientView(selectedClient ?? new PresencisApiClient(config), {
+        suite: config.suite, idempotencyKey: agent.idempotencyKey,
+      });
+    }
+  } catch {
+    const guard = createStreamGuard(stderr);
+    guard.write('Error: Invalid agent configuration.\n');
+    await guard.drainAndDetach();
+    return 2;
   }
 
   // The firewall owns both streams for as long as its session lasts.
-  if (cmd === 'proxy') return runMcpProxy(rest, { stdin, stdout, stderr, client });
+  if (cmd === 'proxy') {
+    const proxyClient = selectedClient ?? (config.suite !== undefined || config.maxCredits !== undefined || config.budget !== undefined
+      ? new PresencisApiClient(config) : null);
+    return runMcpProxy(rest, { stdin, stdout, stderr, client: proxyClient });
+  }
 
   const outGuard = createStreamGuard(stdout);
   const errGuard = createStreamGuard(stderr);
@@ -444,7 +576,8 @@ export async function runCli(
 
   try {
     if (cmd === '--help' || cmd === '-h' || cmd === 'help') {
-      safeWrite(HELP_TEXT);
+      const tapeFlags = DOMAIN_TAPE_LEDGERS.map(plugin => ` | ${plugin.idFlag} <id>`).join('');
+      safeWrite(HELP_TEXT.replace('--ceremony <id>)', `--ceremony <id>${tapeFlags})`) + DOMAIN_COMMANDS_HELP);
       return 0;
     }
     if (cmd === '--version' || cmd === '-v' || cmd === 'version') {
@@ -457,9 +590,38 @@ export async function runCli(
       return obj?.ok ? 0 : 1;
     };
 
-    const apiClient = client ?? new PresencisApiClient();
-
     const compute = COMPUTE_COMMANDS.get(cmd);
+    const op = compute?.lane ? compute : DOMAIN_LEDGER_COMMANDS.get(cmd);
+    const getClient = () => (selectedClient ??= new PresencisApiClient(config));
+    if (op && rest.length === 1 && ['--help', '-h'].includes(rest[0])) {
+      safeWrite(domainHelp(op) + '\n');
+      return 0;
+    }
+    if (op?.cli?.run) {
+      const args = localArguments(op, rest);
+      const runLocal = op.cli.run;
+      const code = await runLocal(args, Object.freeze({
+        get client() { return getClient(); },
+        stdin, stdout, stderr, write: safeWrite, writeErr: safeWriteErr,
+        usage: domainUsage(op), flags: op.cli.flags ?? [],
+        helpers: LOCAL_CLI_HELPERS,
+      }));
+      return [0, 1, 2].includes(code) ? code : 1;
+    }
+
+    const apiClient = getClient();
+    if (op) {
+      if (op.cli) {
+        const { document, id } = await domainDocument(op, rest, stdin);
+        return writeJson(await (id === null ? apiClient[op.method](document) : apiClient[op.method](id, document)));
+      }
+      if (op.action === 'tape') {
+        const { id, opts } = parseLedgerTapeArgs(rest, cmd, op.idField);
+        return writeJson(await apiClient[op.method](id, opts));
+      }
+      if (rest.length !== 1) throw new Error(`Usage: presencis-mcp ${domainUsage(op)}`);
+      return writeJson(await apiClient[op.method](rest[0]));
+    }
     if (compute !== undefined) {
       if (rest.length !== 1) throw new Error(`Usage: presencis-mcp ${compute.command} <file|->`);
       const doc = await readJsonFileOrStdin(rest[0], MAX_STANDARD_BODY_BYTES, stdin, compute);
@@ -468,7 +630,7 @@ export async function runCli(
 
     switch (cmd) {
       case 'list-apis':
-        return writeJson(apiClient.listApis());
+        return writeJson(apiDiscovery(types.isProxy(apiClient) ? new PresencisApiClient(config) : apiClient));
 
       case 'health':
         return writeJson(await apiClient.health());
@@ -733,7 +895,33 @@ export async function runCli(
         if (stdinCount > 1) {
           throw new Error('Only one argument may read from stdin ("-").');
         }
-        const input = await readJsonFileOrStdin(inputPath, MAX_SAVED_RECEIPT_BYTES, stdin);
+        const rawInputText = (await readBoundedFileOrStdin(inputPath, MAX_SAVED_RECEIPT_BYTES, stdin)).toString('utf8');
+        const savedMembers = [];
+        let overflow = false;
+        const input = parseJsonStrict(rawInputText, {
+          allowOverflow: true,
+          onNumber({ value }) { if (!Number.isFinite(value)) overflow = true; },
+          onMember({ field, depth, start, end }) {
+            if (depth === 1 && (field === 'receipt' || (!receiptOnlyFlag.present && SIDE_ARTIFACTS.includes(field)))) {
+              savedMembers.push({ field, start, end });
+            }
+          },
+        });
+        const wrapped = isPlainObject(input) && isPlainObject(input.receipt) && !Object.hasOwn(input, 'receipt_sha256');
+        const receiptObj = wrapped ? input.receipt : input;
+        const expectedOperation = operationFlag.present ? operationFlag.value.replaceAll('-', '_') : undefined;
+        if (wrapped) {
+          for (const { field, start, end } of savedMembers) {
+            const numberRefusal = savedReceiptNumberRefusal(receiptObj, expectedOperation, rawInputText.slice(start, end),
+              { isArtifact: field !== 'receipt' });
+            if (numberRefusal !== null) return writeJson(numberRefusal);
+          }
+        } else {
+          const numberRefusal = savedReceiptNumberRefusal(receiptObj, expectedOperation, rawInputText, { isArtifact: false });
+          if (numberRefusal !== null) return writeJson(numberRefusal);
+        }
+        if (overflow) throw new SyntaxError('invalid_json');
+
         let keysDoc = null;
         if (keysFlag.present) {
           keysDoc = unwrapKeysDocument(await readJsonFileOrStdin(keysFlag.value, MAX_STANDARD_BODY_BYTES, stdin));
@@ -745,8 +933,6 @@ export async function runCli(
           throw new Error('Supply --keys <keys.json> for zero-network offline verification, or pass --fetch-keys to load /.well-known/presencis-verify-keys.json.');
         }
 
-        const wrapped = isPlainObject(input) && isPlainObject(input.receipt) && !Object.hasOwn(input, 'receipt_sha256');
-        const receiptObj = wrapped ? input.receipt : input;
         const expectedKeyId = keyIdFlag.present
           ? keyIdFlag.value
           : (wrapped && typeof input.key_id === 'string' ? input.key_id : null);
@@ -769,7 +955,6 @@ export async function runCli(
         }
 
         // The request is read under the integer policy of its own operation, as the live command would read it.
-        const expectedOperation = operationFlag.present ? operationFlag.value.replaceAll('-', '_') : undefined;
         const { error: requestError, document: expectedDocument } = requestFlag.present
           ? readExpectedDocument((await readBoundedFileOrStdin(requestFlag.value, MAX_STANDARD_BODY_BYTES, stdin)).toString('utf8'), expectedOperation, receiptObj)
           : { error: null, document: undefined };
@@ -779,7 +964,10 @@ export async function runCli(
 
         const receiptRes = await verifyApiReceipt(receiptObj, keysDoc, { expectedKeyId, keyIdPolicy });
         // Nothing was held to a request yet, whether or not one was supplied.
-        if (!receiptRes.ok) return writeJson({ ...receiptRes, request_binding_checked: false });
+        if (!receiptRes.ok) {
+          const { code, reason, wasmSha256, checks } = receiptRes;
+          return writeJson({ ok: false, code, reason, wasmSha256, checks, request_binding_checked: false });
+        }
         // Scrubbed output, shards, packs, exports, payloads, and maps sit beside the receipt, where the signatures do
         // not cover them directly, so an intact receipt alone must never vouch for one that was altered or lost.
         const savedRes = verifySavedArtifacts(receiptRes, receiptObj, wrapped ? input : {}, { receiptOnly: receiptOnlyFlag.present, binding });
@@ -787,7 +975,6 @@ export async function runCli(
         if (eventFlag.present) {
           if (receiptObj?.kind !== 'provenance_inclusion_proof') {
             return writeJson({
-              ...receiptRes,
               ok: false,
               code: 'incompatible_receipt_kind',
               reason: '--event binding requires a provenance_inclusion_proof receipt.',
@@ -796,7 +983,6 @@ export async function runCli(
           const evSigRes = await verifyApiReceipt(expectedEventObj, keysDoc, { keyIdPolicy: 'body' });
           if (!evSigRes.ok) {
             return writeJson({
-              ...receiptRes,
               ok: false,
               code: evSigRes.code,
               reason: `Expected event receipt failed verification: ${evSigRes.reason}`,
@@ -805,12 +991,12 @@ export async function runCli(
         }
         if (receiptObj?.kind === 'provenance_inclusion_proof') {
           const pathRes = verifyProvenanceProofReceipt(receiptObj, expectedEventObj);
-          if (!pathRes.ok) return writeJson({ ...receiptRes, ok: false, code: pathRes.code, reason: pathRes.reason });
+          if (!pathRes.ok) return writeJson({ ok: false, code: pathRes.code, reason: pathRes.reason });
           return writeJson({ ...savedRes, merkle: pathRes });
         }
         if (receiptObj?.kind === 'provenance_event') {
           if (computeProvenanceLeafHash(receiptObj) !== receiptObj.leaf_sha256) {
-            return writeJson({ ...receiptRes, ok: false, code: 'leaf_hash_mismatch', reason: 'Provenance event receipt leaf_sha256 disagrees with canonical RFC 6962 leaf digest.' });
+            return writeJson({ ok: false, code: 'leaf_hash_mismatch', reason: 'Provenance event receipt leaf_sha256 disagrees with canonical RFC 6962 leaf digest.' });
           }
         }
         return writeJson(savedRes);
@@ -826,7 +1012,7 @@ export async function runCli(
           ...options,
           offline: isOffline,
           ci: showsCi,
-          client: isOffline ? null : apiClient,
+          client: apiClient,
           ...(policy === null ? {} : { policy: await readJsonFileOrStdin(policy, MAX_STANDARD_BODY_BYTES, stdin) }),
         });
         const written = [];
@@ -951,7 +1137,7 @@ export async function runCli(
       }
 
       default:
-        safeWriteErr(`Unknown command: ${cmd}\nRun "presencis-mcp --help" for usage.\n`);
+        safeWriteErr(`Unknown command${isSecretText(cmd) ? "" : ": " + cmd}\nRun "presencis-mcp --help" for usage.\n`);
         return 2;
     }
   } catch (err) {

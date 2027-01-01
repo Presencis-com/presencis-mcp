@@ -9,7 +9,7 @@
 import { closeSync, lstatSync, mkdirSync, readdirSync, realpathSync } from 'node:fs';
 import { homedir } from 'node:os';
 import path from 'node:path';
-import { MAX_STANDARD_BODY_BYTES, PresencisApiClient } from './client.mjs';
+import { MAX_STANDARD_BODY_BYTES, PresencisApiClient, deriveClientView, getClientAgentOptions } from './client.mjs';
 import { cryptoAssets, declaredCryptography } from './crypto-names.mjs';
 import { MANIFEST_NAMES, buildDeclaredBom, parseJsonWithComments, parseToml, readManifest } from './manifests.mjs';
 import { MCP_CONFIG_NAMES, REDACTED_LOCAL, declaresServers, holdsCredential, readMcpConfig, strayCredentials } from './mcp-config.mjs';
@@ -646,14 +646,21 @@ function overallVerdict(offline, isComplete, checks, findings) {
 export async function runRepoAudit(rootDir, { offline = false, client = null, ci = false, ...options } = {}) {
   const { requests, checks, inventory, local_findings: findings } = extractRepoAudit(rootDir, options);
   const transport = { requests: 0, responses: 0 };
-  const api = offline ? null : (client ?? new PresencisApiClient()).observedBy({
+  const observer = {
     onRequest() {
       transport.requests += 1;
     },
     onResponse() {
       transport.responses += 1;
     },
-  });
+  };
+  let api = null;
+  if (!offline) {
+    const auditClient = client ?? new PresencisApiClient();
+    api = getClientAgentOptions(auditClient) !== undefined
+      ? deriveClientView(auditClient, { observer })
+      : auditClient.observedBy(observer);
+  }
   const submit = async (check, method, payload, shown, assess) => {
     const text = typeof payload === 'string' ? payload : canonicalize(payload);
     const prepared = { ...check, ...(shown === null ? { request_sha256: sha256Hex(text) } : { request: shown }) };

@@ -1,3 +1,5 @@
+import { DOMAIN_WRITES } from './domains/index.mjs';
+
 // The request contract of each commerce and agent API, as JSON Schema 2020-12. An MCP client reads it as the schema of the
 // document member of the tool, so it can build a valid request without a trial call.
 //
@@ -163,6 +165,17 @@ const attributeText = { type: 'string', pattern: ATTRIBUTE_NAME_PATTERN };
 const ruleCondition = (op, value) => record({ field: attributeText, op, value });
 const signedInteger = integerIn(Number.MIN_SAFE_INTEGER, Number.MAX_SAFE_INTEGER);
 const attributeValue = { ...signedInteger, type: ['null', 'boolean', 'integer', 'string'], maxLength: MAX_ATTRIBUTE_CHARS };
+
+const conceptSctid = {
+  type: 'string', pattern: '^[1-9][0-9]{5,17}$',
+  allOf: [{ pattern: '(?:00|10)[0-9]$' }],
+  description: 'Concept identifier with a valid Verhoeff check digit.',
+};
+const snomedDate = { type: 'string', pattern: '^[0-9]{8}$', description: 'Gregorian YYYYMMDD, years 0001 through 9999.' };
+const rf2Text = (header, rows) => ({
+  type: 'string', minLength: 1, maxLength: 393216, pattern: '^[\\t\\r\\n\\x20-\\x7e]+$',
+  description: `Exact tab-separated header ${JSON.stringify(header)}. ${rows} data rows. LF or CRLF, with at most one terminal line ending.`,
+});
 
 // Tool name -> the schema of its request document.
 export const COMPUTE_DOCUMENT_SCHEMAS = Object.freeze({
@@ -3237,4 +3250,57 @@ export const COMPUTE_DOCUMENT_SCHEMAS = Object.freeze({
       }
     ]
   },
+  verify_snomed_subsumption: {
+    ...record({
+      query_id: identifierText,
+      edition_id: identifierText,
+      concept_id: conceptSctid,
+      target_root_id: conceptSctid,
+      licence_ref: { ...lineOf(128), allOf: [{ pattern: '\\S' }], description: 'Opaque, non-personal licence reference.' },
+      expected_snapshot_sha256: { type: 'string', pattern: '^[0-9a-f]{64}$' },
+      concept_graph: record({
+        effective_time: snomedDate,
+        concepts: listOf(record({
+          concept_id: conceptSctid, active: flag, parents: listOf(conceptSctid, 64),
+        }, ['concept_id', 'active']), 4096, 1),
+      }, ['concepts']),
+      rf2_snapshot: record({
+        concepts_tsv: rf2Text('id\teffectiveTime\tactive\tmoduleId\tdefinitionStatusId', '1 to 4096'),
+        relationships_tsv: rf2Text('id\teffectiveTime\tactive\tmoduleId\tsourceId\tdestinationId\trelationshipGroup\ttypeId\tcharacteristicTypeId\tmodifierId', '0 to 16384'),
+        characteristic_type_id: conceptSctid,
+      }, ['concepts_tsv', 'relationships_tsv']),
+    }, ['query_id', 'edition_id', 'concept_id', 'target_root_id']),
+    oneOf: [{ required: ['concept_graph'] }, { required: ['rf2_snapshot'] }],
+    examples: [
+      {
+        "query_id": "synthetic-ancestry",
+        "edition_id": "synthetic",
+        "concept_id": "102002",
+        "target_root_id": "100005",
+        "expected_snapshot_sha256": "b3dffb57c1dfc7fe82b120ca312516beba0d820125131ffb55e5e33e708df930",
+        "concept_graph": {
+          "effective_time": "20260101",
+          "concepts": [
+            { "concept_id": "100005", "active": true },
+            { "concept_id": "101009", "active": true, "parents": ["100005"] },
+            { "concept_id": "102002", "active": true, "parents": ["101009"] }
+          ]
+        }
+      },
+      {
+        "query_id": "synthetic-duplicate-parent",
+        "edition_id": "synthetic",
+        "concept_id": "101009",
+        "target_root_id": "100005",
+        "concept_graph": {
+          "effective_time": "20260101",
+          "concepts": [
+            { "concept_id": "100005", "active": true },
+            { "concept_id": "101009", "active": true, "parents": ["100005", "100005"] }
+          ]
+        }
+      }
+    ],
+  },
+  ...Object.fromEntries(DOMAIN_WRITES.map(op => [op.tool, op.documentSchema])),
 });
